@@ -972,6 +972,10 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 		return buildShowPitr(stmt, ctx)
 	case *tree.CloneTable:
 		return buildCloneTable(stmt, ctx)
+	case *tree.CreatePropertyGraph:
+		// Graph declarations are bound by GRAPH_TABLE queries; durable graph
+		// DDL with its catalog, dependency and privilege rules is not implemented.
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "CREATE PROPERTY GRAPH")
 	default:
 		return nil, moerr.NewInternalErrorf(ctx.GetContext(), "statement: '%v'", tree.String(stmt, dialect.MYSQL))
 	}

@@ -6983,6 +6983,11 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		if st.Name != nil {
 			dbName = string(st.Name.SchemaName)
 		}
+	case *tree.CreatePropertyGraph:
+		// Planning rejects the statement before it reads or writes anything;
+		// durable graph DDL will define its own privileges.
+		objType = objectTypeNone
+		kind = privilegeKindNone
 	case *tree.AlterDataBaseConfig:
 		objType = objectTypeNone
 		kind = privilegeKindNone
