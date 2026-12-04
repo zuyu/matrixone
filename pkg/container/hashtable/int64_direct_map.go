@@ -238,31 +238,36 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 			return false, err
 		}
 	}
-	pages := dm.pages
-	resized := newBase != dm.basePage || newLen != uint64(len(dm.pages))
-	if resized {
-		var err error
-		if pages, err = makeHashTableDescriptorSlice[*directPage](
-			int(newLen), dm.mp, dm.account, dm.descriptorSite()); err != nil {
+	if newBase != dm.basePage || newLen != uint64(len(dm.pages)) {
+		pages, err := makeHashTableDescriptorSlice[*directPage](
+			int(newLen), dm.mp, dm.account, dm.descriptorSite())
+		if err != nil {
 			freeHashTableCellSlice(dm.mp, slab)
 			return false, err
 		}
 		if len(dm.pages) > 0 {
 			copy(pages[dm.basePage-newBase:], dm.pages)
 		}
-		freeHashTableDescriptorSlice(dm.mp, dm.pages, dm.account)
+		// Install the new directory before releasing the old one, so that
+		// Free always owns exactly what is allocated.
+		old := dm.pages
+		dm.pages, dm.basePage = pages, newBase
+		freeHashTableDescriptorSlice(dm.mp, old, dm.account)
 	}
 	if slab != nil {
 		dm.slabs = append(dm.slabs, slab)
 		dm.slabBytes += uint64(len(slab)) * 4
-		dm.spare = slab
 	}
+	// The new slab was sized for the pages the uncut tail of the last one
+	// cannot hold, so cut that tail first.
 	for _, page := range missing[:missingCnt] {
-		pages[page-newBase] = (*directPage)(dm.spare[:directPageSlots])
+		if len(dm.spare) < directPageSlots {
+			dm.spare, slab = slab, nil
+		}
+		dm.pages[page-newBase] = (*directPage)(dm.spare[:directPageSlots])
 		dm.spare = dm.spare[directPageSlots:]
+		dm.pageCnt++
 	}
-	dm.pages, dm.basePage = pages, newBase
-	dm.pageCnt += uint64(missingCnt)
 	for row, flag := range inserted[:n] {
 		if flag == 0 {
 			continue

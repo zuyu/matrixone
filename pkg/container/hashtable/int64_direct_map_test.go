@@ -15,6 +15,7 @@
 package hashtable
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"unsafe"
@@ -160,6 +161,44 @@ func TestInt64DirectMapPlanSkipsRingRowsAndRepeats(t *testing.T) {
 	// A stale base is refused before anything changes.
 	_, err = dm.PlanInsertBatch(0, nil, []uint64{11}, values, inserted, false)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvariant)
+}
+
+// Near the memory bound a new slab covers only the pages that the uncut tail
+// of the last slab cannot: the commit must cut that tail first. Each run
+// opens pages in commits of a repeating size until the bound refuses one.
+func TestInt64DirectMapGrowsToItsBoundAcrossSlabs(t *testing.T) {
+	// Short commits leave a few pages uncut; a longer one then needs more.
+	for _, sizes := range [][]int{{1, 2, 3}, {1, 1, 1, 5}, {1, 1, 4, 1, 7}, {2, 1, 6}, {3, 1, 1, 9}} {
+		t.Run(fmt.Sprint(sizes), func(t *testing.T) {
+			ht, dm := newTestDirectMap(t, nil)
+			defer ht.Free()
+			defer dm.Free()
+			want := map[uint64]uint64{}
+			page := uint64(0)
+			for commit := 0; ; commit++ {
+				keys := make([]uint64, sizes[commit%len(sizes)])
+				for i := range keys {
+					keys[i] = page<<directPageBits | uint64(commit%directPageSlots)
+					page++
+				}
+				values, published, err := insertDirect(t, dm, keys)
+				require.NoError(t, err)
+				if !published {
+					break
+				}
+				for i, key := range keys {
+					want[key] = values[i]
+				}
+			}
+			require.Equal(t, uint64(len(want)), dm.Cardinality())
+			require.Greater(t, dm.pageCnt, uint64(16), "the bound was reached with slabs in use")
+			found := make([]uint64, 1)
+			for key, value := range want {
+				dm.FindBatch([]uint64{key}, found)
+				require.Equal(t, value, found[0], "key %d", key)
+			}
+		})
+	}
 }
 
 func TestInt64DirectMapRefusesKeysTooSparseForIt(t *testing.T) {
