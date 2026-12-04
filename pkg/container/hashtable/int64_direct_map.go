@@ -34,6 +34,11 @@ const (
 	directBytesPerGroup = 32
 	directFloorBytes    = 1 << 20
 	directPointerBytes  = uint64(unsafe.Sizeof((*directPage)(nil)))
+	// Pages are cut from slabs that double with the page count up to the
+	// hash table's segment size. A large index then makes a few allocations
+	// rather than one per page, and its slabs are large enough for the
+	// allocator to back them with huge pages, as it does the hash table's.
+	directSlabPages = maxBlockSize / directPageBytes
 )
 
 type directPage = [directPageSlots]uint32
@@ -54,6 +59,10 @@ type Int64DirectMap struct {
 	basePage uint64
 	pageCnt  uint64
 	elemCnt  uint64
+	// slabs hold the pages; spare is the uncut tail of the last one.
+	slabs     [][]uint32
+	spare     []uint32
+	slabBytes uint64
 }
 
 // NewInt64DirectMap creates an empty index in place of the empty ht, whose
@@ -71,18 +80,17 @@ func NewInt64DirectMap(ht *Int64HashMap) (*Int64DirectMap, error) {
 func (dm *Int64DirectMap) Cardinality() uint64 { return dm.elemCnt }
 
 func (dm *Int64DirectMap) Size() int64 {
-	return int64(uint64(len(dm.pages))*directPointerBytes + dm.pageCnt*directPageBytes)
+	return int64(uint64(len(dm.pages))*directPointerBytes + dm.slabBytes)
 }
 
 func (dm *Int64DirectMap) Free() {
-	for i, page := range dm.pages {
-		if page != nil {
-			freeHashTableCellSlice(dm.mp, page[:])
-			dm.pages[i] = nil
-		}
+	for i, slab := range dm.slabs {
+		freeHashTableCellSlice(dm.mp, slab)
+		dm.slabs[i] = nil
 	}
 	freeHashTableDescriptorSlice(dm.mp, dm.pages, dm.account)
 	dm.pages, dm.basePage, dm.pageCnt, dm.elemCnt = nil, 0, 0, 0
+	dm.slabs, dm.spare, dm.slabBytes = nil, nil, 0
 }
 
 func (dm *Int64DirectMap) find(key uint64) uint64 {
@@ -175,8 +183,9 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 	if base != dm.elemCnt || len(values) < n || len(inserted) < n {
 		return false, mpool.ErrAllocationAccountInvariant
 	}
-	// Validate the whole plan and collect the pages it needs before any
-	// allocation, so a rejected plan leaves no trace.
+	// Check the plan and collect the pages it lacks before any allocation,
+	// so a refused plan leaves no trace. Whether a new key's slot is free is
+	// checked as it is written.
 	var missing [256]uint64
 	missingCnt := 0
 	next := base
@@ -186,24 +195,20 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 			continue
 		}
 		next++
-		key := keys[row]
-		if flag != 1 || values[row] != next || dm.find(key) != 0 {
+		if flag != 1 || values[row] != next {
 			return false, mpool.ErrAllocationAccountInvariant
 		}
-		page := key >> directPageBits
+		page := keys[row] >> directPageBits
 		minPage, maxPage = min(minPage, page), max(maxPage, page)
 		if index := page - dm.basePage; index < uint64(len(dm.pages)) && dm.pages[index] != nil {
 			continue
 		}
-		if missingCnt > 0 && missing[missingCnt-1] == page {
-			continue
-		}
-		known := false
+		known := missingCnt > 0 && missing[missingCnt-1] == page
 		for _, other := range missing[:missingCnt] {
-			if other == page {
-				known = true
+			if known {
 				break
 			}
+			known = other == page
 		}
 		if !known {
 			if missingCnt == len(missing) {
@@ -221,42 +226,40 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 		return false, nil
 	}
 
-	newBase, newLen, fits := dm.planDirectory(minPage, maxPage, next, uint64(missingCnt))
+	newBase, newLen, slabPages, fits := dm.plan(minPage, maxPage, next, uint64(missingCnt))
 	if !fits {
 		return false, nil
 	}
-
-	pages := dm.pages
-	if newBase != dm.basePage || newLen != uint64(len(dm.pages)) {
+	var slab []uint32
+	if slabPages > 0 {
 		var err error
-		pages, err = makeHashTableDescriptorSlice[*directPage](
-			int(newLen), dm.mp, dm.account, dm.descriptorSite())
-		if err != nil {
+		if slab, err = makeHashTableCellSlice[uint32](
+			int(slabPages*directPageSlots), dm.mp, dm.account, dm.cellSite()); err != nil {
 			return false, err
 		}
-		clear(pages)
+	}
+	pages := dm.pages
+	resized := newBase != dm.basePage || newLen != uint64(len(dm.pages))
+	if resized {
+		var err error
+		if pages, err = makeHashTableDescriptorSlice[*directPage](
+			int(newLen), dm.mp, dm.account, dm.descriptorSite()); err != nil {
+			freeHashTableCellSlice(dm.mp, slab)
+			return false, err
+		}
 		if len(dm.pages) > 0 {
 			copy(pages[dm.basePage-newBase:], dm.pages)
 		}
-	}
-	for i, page := range missing[:missingCnt] {
-		cells, err := makeHashTableCellSlice[uint32](
-			directPageSlots, dm.mp, dm.account, dm.cellSite())
-		if err != nil {
-			for _, done := range missing[:i] {
-				freeHashTableCellSlice(dm.mp, pages[done-newBase][:])
-				pages[done-newBase] = nil
-			}
-			if len(pages) != len(dm.pages) || newBase != dm.basePage {
-				freeHashTableDescriptorSlice(dm.mp, pages, dm.account)
-			}
-			return false, err
-		}
-		clear(cells)
-		pages[page-newBase] = (*directPage)(cells)
-	}
-	if newBase != dm.basePage || newLen != uint64(len(dm.pages)) {
 		freeHashTableDescriptorSlice(dm.mp, dm.pages, dm.account)
+	}
+	if slab != nil {
+		dm.slabs = append(dm.slabs, slab)
+		dm.slabBytes += uint64(len(slab)) * 4
+		dm.spare = slab
+	}
+	for _, page := range missing[:missingCnt] {
+		pages[page-newBase] = (*directPage)(dm.spare[:directPageSlots])
+		dm.spare = dm.spare[directPageSlots:]
 	}
 	dm.pages, dm.basePage = pages, newBase
 	dm.pageCnt += uint64(missingCnt)
@@ -267,8 +270,8 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 		key := keys[row]
 		slot := &dm.pages[key>>directPageBits-newBase][key&directPageMask]
 		if *slot != 0 {
-			// Two rows of the plan claim one key. Undo the rows written so
-			// far; the new pages stay as empty pages.
+			// The key existed, or two rows of the plan claim it. Undo the
+			// rows written so far; the new pages stay as empty pages.
 			for prior, written := range inserted[:row] {
 				if written != 0 {
 					key := keys[prior]
@@ -283,22 +286,36 @@ func (dm *Int64DirectMap) CommitInsertBatch(
 	return true, nil
 }
 
-// planDirectory returns the directory that covers pages [minPage, maxPage]
-// besides the current one, and whether it and needPages more pages stay
-// within the memory bound for groups keys. It prefers geometric growth, so a
-// scan that advances one page at a time copies the directory a logarithmic
-// number of times, and falls back to the exact extent near the bound.
-func (dm *Int64DirectMap) planDirectory(
+// plan returns the directory that covers pages [minPage, maxPage] besides the
+// current one, the size of the slab to add for needPages new pages, and
+// whether both stay within the memory bound for groups keys. It prefers
+// geometric growth of each, so a scan that advances one page at a time copies
+// the directory and allocates a logarithmic number of times, and falls back
+// to the exact extents near the bound.
+func (dm *Int64DirectMap) plan(
 	minPage, maxPage, groups, needPages uint64,
-) (base, length uint64, fits bool) {
+) (base, length, slabPages uint64, fits bool) {
 	limit := max(uint64(directFloorBytes), directBytesPerGroup*groups)
-	within := func(base, end uint64) bool {
+	within := func(base, end, slabPages uint64) bool {
 		length := end - base
 		return length <= limit/directPointerBytes &&
-			length*directPointerBytes+(dm.pageCnt+needPages)*directPageBytes <= limit
+			slabPages <= limit/directPageBytes &&
+			length*directPointerBytes+dm.slabBytes+slabPages*directPageBytes <= limit
+	}
+	exactSlab := uint64(0)
+	if spare := uint64(len(dm.spare)) / directPageSlots; needPages > spare {
+		exactSlab = needPages - spare
+	}
+	grownSlab := exactSlab
+	if exactSlab > 0 {
+		grownSlab = max(exactSlab, min(directSlabPages, max(1, dm.pageCnt)))
 	}
 	if len(dm.pages) == 0 {
-		return minPage, maxPage + 1 - minPage, within(minPage, maxPage+1)
+		end := maxPage + 1
+		if within(minPage, end, grownSlab) {
+			return minPage, end - minPage, grownSlab, true
+		}
+		return minPage, end - minPage, exactSlab, within(minPage, end, exactSlab)
 	}
 	span := uint64(len(dm.pages))
 	base, end := min(dm.basePage, minPage), max(dm.basePage+span, maxPage+1)
@@ -309,10 +326,10 @@ func (dm *Int64DirectMap) planDirectory(
 	if end > dm.basePage+span {
 		grownEnd = max(end, dm.basePage+2*span)
 	}
-	if within(grownBase, grownEnd) {
-		return grownBase, grownEnd - grownBase, true
+	if within(grownBase, grownEnd, grownSlab) {
+		return grownBase, grownEnd - grownBase, grownSlab, true
 	}
-	return base, end - base, within(base, end)
+	return base, end - base, exactSlab, within(base, end, exactSlab)
 }
 
 // TransferTo moves every key of the index into ht, the table it was created

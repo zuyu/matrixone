@@ -97,6 +97,9 @@ func TestInt64DirectMapGivesFirstSeenValuesAndHashTableHashes(t *testing.T) {
 				}
 			}
 			require.Equal(t, uint64(len(want)), dm.Cardinality())
+			// Slabs double, so their unused tail never exceeds the pages
+			// in use (plus the first page).
+			require.LessOrEqual(t, dm.slabBytes, 2*dm.pageCnt*directPageBytes+directPageBytes)
 
 			// Spill partitions use these hashes, so they must be the hash
 			// table's for the same values.
