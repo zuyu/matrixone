@@ -27,6 +27,7 @@ import (
 type countStarExec struct {
 	aggExec
 	extra int64
+	fill  *fillTable[struct{}]
 }
 
 func (exec *countStarExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -50,15 +51,11 @@ func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vec
 	}
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 rows:
 	for i := 0; i < n; i++ {
@@ -80,13 +77,13 @@ rows:
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localCnts[nSlots] = 1
+				table.grps[nSlots] = g
+				table.cnts[nSlots] = 1
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				localCnts[s]++
+			if table.grps[s] == g {
+				table.cnts[s]++
 				break
 			}
 			h++
@@ -96,14 +93,14 @@ rows:
 	lastX := -1
 	var vals []int64
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
 			vals = chunkArr[int64](exec.state[x].vecs[0])
 		}
 		y := g & aggBatchSizeMask
-		vals[y] += localCnts[s]
+		vals[y] += table.cnts[s]
 	}
 	return nil
 }
@@ -159,6 +156,7 @@ type countColumnExec struct {
 	aggExec
 	extra                 int64
 	distinctContributions []*vector.Vector
+	fill                  *fillTable[struct{}]
 }
 
 func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -187,15 +185,11 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 	}
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 	hasNull := vec.HasNull()
 rows:
@@ -223,13 +217,13 @@ rows:
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localCnts[nSlots] = 1
+				table.grps[nSlots] = g
+				table.cnts[nSlots] = 1
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				localCnts[s]++
+			if table.grps[s] == g {
+				table.cnts[s]++
 				break
 			}
 			h++
@@ -239,14 +233,14 @@ rows:
 	lastX := -1
 	var vals []int64
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
 			vals = chunkArr[int64](exec.state[x].vecs[0])
 		}
 		y := g & aggBatchSizeMask
-		vals[y] += localCnts[s]
+		vals[y] += table.cnts[s]
 	}
 	return nil
 }

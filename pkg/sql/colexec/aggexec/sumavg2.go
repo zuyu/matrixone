@@ -220,6 +220,7 @@ type sumAvgExec[T float64 | int64 | uint64, A types.Ints | types.UInts | types.F
 	exactAvg           bool
 	ofCheck            func(T, T, T) error
 	windowNonNullCount int64
+	fill               *fillTable[T]
 }
 
 func (*sumAvgExec[T, A]) sourcePreservingMerge() {}
@@ -485,15 +486,11 @@ func (exec *sumAvgExec[T, A]) batchFillSum(offset int, groups []uint64, vectors 
 	vals, selection, isConst := fixedAggregateInput[A](vec)
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localSums [maxSlots]T
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 	hasNull := vec.HasNull()
 	for i := 0; i < n; i++ {
@@ -539,18 +536,18 @@ func (exec *sumAvgExec[T, A]) batchFillSum(offset int, groups []uint64, vectors 
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localSums[nSlots] = val
+				table.grps[nSlots] = g
+				table.vals[nSlots] = val
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				old := localSums[s]
+			if table.grps[s] == g {
+				old := table.vals[s]
 				result := old + val
 				if err := exec.ofCheck(old, val, result); err != nil {
 					return err
 				}
-				localSums[s] = result
+				table.vals[s] = result
 				break
 			}
 			h++
@@ -561,7 +558,7 @@ func (exec *sumAvgExec[T, A]) batchFillSum(offset int, groups []uint64, vectors 
 	var sums []T
 	var sumVec *vector.Vector
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -570,7 +567,7 @@ func (exec *sumAvgExec[T, A]) batchFillSum(offset int, groups []uint64, vectors 
 		}
 		y := g & aggBatchSizeMask
 		old := sums[y]
-		add := localSums[s]
+		add := table.vals[s]
 		result := old + add
 		if err := exec.ofCheck(old, add, result); err != nil {
 			return err
@@ -593,16 +590,11 @@ func (exec *sumAvgExec[T, A]) batchFillAvg(offset int, groups []uint64, vectors 
 	vals, selection, isConst := fixedAggregateInput[A](vec)
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localSums [maxSlots]T
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 	hasNull := vec.HasNull()
 	for i := 0; i < n; i++ {
@@ -646,20 +638,20 @@ func (exec *sumAvgExec[T, A]) batchFillAvg(offset int, groups []uint64, vectors 
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localSums[nSlots] = val
-				localCnts[nSlots] = 1
+				table.grps[nSlots] = g
+				table.vals[nSlots] = val
+				table.cnts[nSlots] = 1
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				old := localSums[s]
+			if table.grps[s] == g {
+				old := table.vals[s]
 				result := old + val
 				if err := exec.ofCheck(old, val, result); err != nil {
 					return err
 				}
-				localSums[s] = result
-				localCnts[s]++
+				table.vals[s] = result
+				table.cnts[s]++
 				break
 			}
 			h++
@@ -670,7 +662,7 @@ func (exec *sumAvgExec[T, A]) batchFillAvg(offset int, groups []uint64, vectors 
 	var sums []T
 	var cnts []int64
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -679,13 +671,13 @@ func (exec *sumAvgExec[T, A]) batchFillAvg(offset int, groups []uint64, vectors 
 		}
 		y := g & aggBatchSizeMask
 		old := sums[y]
-		add := localSums[s]
+		add := table.vals[s]
 		result := old + add
 		if err := exec.ofCheck(old, add, result); err != nil {
 			return err
 		}
 		sums[y] = result
-		cnts[y] += localCnts[s]
+		cnts[y] += table.cnts[s]
 	}
 	return nil
 }
@@ -1218,6 +1210,7 @@ type sumAvgDecExec[A sumAvgDecimalArg, S sumAvgDecimalState] struct {
 	localAddSafe       bool // true when state type is wider than arg type (overflow impossible in local buffer)
 	narrowAvgResult    bool // AVG: Decimal256 state with a declared Decimal128 result
 	windowNonNullCount int64
+	fill               *fillTable[S]
 }
 
 func (*sumAvgDecExec[A, S]) sourcePreservingMerge() {}
@@ -1487,15 +1480,11 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 	args, selection, isConst := fixedAggregateInput[A](vec)
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localSums [maxSlots]S
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 	hasNull := vec.HasNull()
 	for i := 0; i < n; i++ {
@@ -1541,17 +1530,17 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localSums[nSlots] = val
+				table.grps[nSlots] = g
+				table.vals[nSlots] = val
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
+			if table.grps[s] == g {
 				if exec.localAddSafe {
-					localSums[s] = decimalStateAddUnchecked(localSums[s], val)
+					table.vals[s] = decimalStateAddUnchecked(table.vals[s], val)
 				} else {
 					var err error
-					if localSums[s], err = decimalStateAdd(localSums[s], val); err != nil {
+					if table.vals[s], err = decimalStateAdd(table.vals[s], val); err != nil {
 						return err
 					}
 				}
@@ -1565,7 +1554,7 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 	var sums []S
 	var sumVec *vector.Vector
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -1575,10 +1564,10 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 		y := g & aggBatchSizeMask
 		if sumVec.IsNull(y) {
 			sumVec.UnsetNull(y)
-			sums[y] = localSums[s]
+			sums[y] = table.vals[s]
 		} else {
 			var err error
-			if sums[y], err = decimalStateAdd(sums[y], localSums[s]); err != nil {
+			if sums[y], err = decimalStateAdd(sums[y], table.vals[s]); err != nil {
 				return err
 			}
 		}
@@ -1596,16 +1585,11 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 	args, selection, isConst := fixedAggregateInput[A](vec)
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localSums [maxSlots]S
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 	hasNull := vec.HasNull()
 	for i := 0; i < n; i++ {
@@ -1647,22 +1631,22 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localSums[nSlots] = val
-				localCnts[nSlots] = 1
+				table.grps[nSlots] = g
+				table.vals[nSlots] = val
+				table.cnts[nSlots] = 1
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
+			if table.grps[s] == g {
 				if exec.localAddSafe {
-					localSums[s] = decimalStateAddUnchecked(localSums[s], val)
+					table.vals[s] = decimalStateAddUnchecked(table.vals[s], val)
 				} else {
 					var err error
-					if localSums[s], err = decimalStateAdd(localSums[s], val); err != nil {
+					if table.vals[s], err = decimalStateAdd(table.vals[s], val); err != nil {
 						return err
 					}
 				}
-				localCnts[s]++
+				table.cnts[s]++
 				break
 			}
 			h++
@@ -1673,7 +1657,7 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 	var sums []S
 	var cnts []int64
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -1682,10 +1666,10 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 		}
 		y := g & aggBatchSizeMask
 		var err error
-		if sums[y], err = decimalStateAdd(sums[y], localSums[s]); err != nil {
+		if sums[y], err = decimalStateAdd(sums[y], table.vals[s]); err != nil {
 			return err
 		}
-		cnts[y] += localCnts[s]
+		cnts[y] += table.cnts[s]
 	}
 	return nil
 }

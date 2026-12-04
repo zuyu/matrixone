@@ -18,8 +18,6 @@ package aggexec
 // Eliminates interface boxing, type switches, and per-add overflow checks.
 
 import (
-	"encoding/binary"
-
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -47,6 +45,7 @@ type sumDecimal64FastExec struct {
 	aggExec
 	isSum          bool
 	widenSumResult bool
+	fill           *fillTable[types.Decimal128]
 }
 
 func (*sumDecimal64FastExec) sourcePreservingMerge() {}
@@ -239,15 +238,11 @@ func (exec *sumDecimal64FastExec) batchFill(offset int, groups []uint64, vectors
 		np = vec.GetNulls().GetBitmap()
 	}
 
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localSums [maxSlots]types.Decimal128
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-	for i := 0; i < len(slotOf); i += 8 {
-		binary.LittleEndian.PutUint64(slotOf[i:i+8], ^uint64(0))
-	}
 	fallbackLastX := -1
 	var fallbackSums []types.Decimal128
 	var fallbackCnts []int64
@@ -283,15 +278,15 @@ func (exec *sumDecimal64FastExec) batchFill(offset int, groups []uint64, vectors
 			s := slotOf[h]
 			if s == 0xFF {
 				slotOf[h] = uint8(nSlots)
-				localGrps[nSlots] = g
-				localSums[nSlots] = val
-				localCnts[nSlots] = 1
+				table.grps[nSlots] = g
+				table.vals[nSlots] = val
+				table.cnts[nSlots] = 1
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				localSums[s] = localSums[s].Add128Unchecked(val)
-				localCnts[s]++
+			if table.grps[s] == g {
+				table.vals[s] = table.vals[s].Add128Unchecked(val)
+				table.cnts[s]++
 				break
 			}
 		}
@@ -301,7 +296,7 @@ func (exec *sumDecimal64FastExec) batchFill(offset int, groups []uint64, vectors
 	var sums []types.Decimal128
 	var cnts []int64
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -309,8 +304,8 @@ func (exec *sumDecimal64FastExec) batchFill(offset int, groups []uint64, vectors
 			cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[1])
 		}
 		y := g & aggBatchSizeMask
-		sums[y] = sums[y].Add128Unchecked(localSums[s])
-		cnts[y] += localCnts[s]
+		sums[y] = sums[y].Add128Unchecked(table.vals[s])
+		cnts[y] += table.cnts[s]
 	}
 	return nil
 }
@@ -544,6 +539,7 @@ type sumDecimal128FastExec struct {
 	isSum          bool
 	overflowCheck  bool // true when input precision > 28 (SUM can overflow)
 	widenSumResult bool
+	fill           *fillTable[types.Decimal128]
 }
 
 func (*sumDecimal128FastExec) sourcePreservingMerge() {}
@@ -707,15 +703,11 @@ func (exec *sumDecimal128FastExec) batchFill(offset int, groups []uint64, vector
 	}
 	checked := exec.overflowCheck
 
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localSums [maxSlots]types.Decimal128
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-	for i := range slotOf {
-		slotOf[i] = 0xFF
-	}
 
 	for i, grp := range groups {
 		if grp == GroupNotMatched {
@@ -747,22 +739,22 @@ func (exec *sumDecimal128FastExec) batchFill(offset int, groups []uint64, vector
 					break
 				}
 				slotOf[h] = uint8(nSlots)
-				localGrps[nSlots] = g
-				localSums[nSlots] = val
-				localCnts[nSlots] = 1
+				table.grps[nSlots] = g
+				table.vals[nSlots] = val
+				table.cnts[nSlots] = 1
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
+			if table.grps[s] == g {
 				if checked {
 					var err error
-					if localSums[s], err = localSums[s].Add128(val); err != nil {
+					if table.vals[s], err = table.vals[s].Add128(val); err != nil {
 						return err
 					}
 				} else {
-					localSums[s] = localSums[s].Add128Unchecked(val)
+					table.vals[s] = table.vals[s].Add128Unchecked(val)
 				}
-				localCnts[s]++
+				table.cnts[s]++
 				break
 			}
 		}
@@ -772,7 +764,7 @@ func (exec *sumDecimal128FastExec) batchFill(offset int, groups []uint64, vector
 	var sums []types.Decimal128
 	var cnts []int64
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -782,13 +774,13 @@ func (exec *sumDecimal128FastExec) batchFill(offset int, groups []uint64, vector
 		y := g & aggBatchSizeMask
 		if checked {
 			var err error
-			if sums[y], err = sums[y].Add128(localSums[s]); err != nil {
+			if sums[y], err = sums[y].Add128(table.vals[s]); err != nil {
 				return err
 			}
 		} else {
-			sums[y] = sums[y].Add128Unchecked(localSums[s])
+			sums[y] = sums[y].Add128Unchecked(table.vals[s])
 		}
-		cnts[y] += localCnts[s]
+		cnts[y] += table.cnts[s]
 	}
 	return nil
 }

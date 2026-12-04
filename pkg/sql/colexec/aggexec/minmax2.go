@@ -31,6 +31,7 @@ type minMaxExecFixed[T types.FixedSizeT] struct {
 	comp     func(T, T) int
 	hasExtra bool
 	extra    T
+	fill     *fillTable[T]
 }
 
 type minMaxExecBytes struct {
@@ -97,15 +98,11 @@ func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors [
 	vals, selection, isConst := fixedAggregateInput[T](vec)
 
 	const slotEmpty = 0xFF
-	const maxSlots = 255
+	const maxSlots = fillSlots
 	var slotOf [256]uint8
-	var localVals [maxSlots]T
-	var localGrps [maxSlots]uint64
+	clearSlotIndex(&slotOf)
+	table := fillTableOf(&exec.fill)
 	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
 
 	hasNull := vec.HasNull()
 	for i := 0; i < n; i++ {
@@ -149,14 +146,14 @@ func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors [
 				}
 				s = uint8(nSlots)
 				slotOf[h] = s
-				localGrps[nSlots] = g
-				localVals[nSlots] = value
+				table.grps[nSlots] = g
+				table.vals[nSlots] = value
 				nSlots++
 				break
 			}
-			if localGrps[s] == g {
-				if exec.comp(value, localVals[s]) < 0 {
-					localVals[s] = value
+			if table.grps[s] == g {
+				if exec.comp(value, table.vals[s]) < 0 {
+					table.vals[s] = value
 				}
 				break
 			}
@@ -168,7 +165,7 @@ func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors [
 	var aggs []T
 	var aggVec *vector.Vector
 	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
+		g := table.grps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
@@ -178,9 +175,9 @@ func (exec *minMaxExecFixed[T]) BatchFill(offset int, groups []uint64, vectors [
 		y := g & aggBatchSizeMask
 		if aggVec.IsNull(y) {
 			aggVec.UnsetNull(y)
-			aggs[y] = localVals[s]
-		} else if exec.comp(localVals[s], aggs[y]) < 0 {
-			aggs[y] = localVals[s]
+			aggs[y] = table.vals[s]
+		} else if exec.comp(table.vals[s], aggs[y]) < 0 {
+			aggs[y] = table.vals[s]
 		}
 	}
 	return nil
