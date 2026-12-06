@@ -79,13 +79,12 @@ func TestPlanGroupAggregates(t *testing.T) {
 		{"the same sum twice beside its avg", []AggFuncExecExpression{agg(AggIdOfSum, 1), agg(AggIdOfSum, 1), agg(AggIdOfAvg, 1)}, "sum(1) count(1)"},
 		{"two columns and other aggregates", []AggFuncExecExpression{
 			agg(AggIdOfMin, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountStar, 1), agg(AggIdOfAvg, 1), agg(AggIdOfSum, 1), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3),
-		}, "min(0) sum(0) count(0) starcount(1) sum(1) count(1) max(3) avg(3)"},
-		// SUM over DOUBLE still keeps the loop AVG's executor has, so an AVG
-		// alone would only add a COUNT.
+		}, "min(0) sum(0) count(0) starcount(1) sum(1) count(1) max(3) sum(3) count(3)"},
 		{"avg of a double beside its sum", []AggFuncExecExpression{agg(AggIdOfAvg, 3), agg(AggIdOfSum, 3)}, "sum(3) count(3)"},
-		// SUM over INT accumulates in Decimal128 where AVG keeps an int64,
-		// and over DECIMAL(18,2) in Decimal256 where AVG keeps a Decimal128.
-		{"avg alone where sum is wider", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "avg(2) avg(4)"},
+		// SUM over INT runs on a count-free executor, though in Decimal128
+		// where AVG keeps an int64. SUM over DECIMAL(18,2) is a Decimal256
+		// on the executor AVG has, which keeps a count of its own.
+		{"avg alone of an int and a wide decimal", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "sum(2) count(2) avg(4)"},
 		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
 		{"no avg", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfCountColumn, 0), agg(AggIdOfSum, 0)}, "sum(0) count(0) sum(0)"},
 		{"a distinct aggregate", []AggFuncExecExpression{agg(AggIdOfAvg, 0), distinct}, "avg(0) distinct count(1)"},
@@ -182,4 +181,76 @@ func TestGroupOutputsFreesEverythingOnError(t *testing.T) {
 	_, err := run.Outputs(mp, [][]*vector.Vector{{sums}, {counts}})
 	require.Error(t, err)
 	require.Zero(t, mp.CurrNB())
+}
+
+// TestPlanGroupAggregatesAvgAlone: an AVG alone is finished from SUM and
+// COUNT exactly where its SUM runs on a count-free executor, and then
+// returns what the AVG executor returns.
+func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
+	derived := 0
+	for _, arg := range avgFromSumArgs() {
+		t.Run(arg.typ.String(), func(t *testing.T) {
+			aggs := []AggFuncExecExpression{MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, arg.typ), nil)}
+			run := PlanGroupAggregates(aggs)
+			sum := []types.Type{arg.typ}
+			countFree := groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum)
+			require.Equal(t, AvgFromSumSupported(arg.typ) && countFree, run.Derived())
+			if !run.Derived() {
+				return
+			}
+			derived++
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			rng := rand.New(rand.NewSource(int64(arg.typ.Oid)))
+			const rows, groups = 20000, AggBatchSize + 40
+			ids := make([]uint64, rows)
+			input := vector.NewVec(arg.typ, mp)
+			for i := range ids {
+				if i%13 != 0 {
+					ids[i] = uint64(rng.Intn(groups-1)) + 1
+				}
+				appendAvgFromSumValue(t, input, arg.typ, arg.value(rng), rng.Intn(7) == 0, mp)
+			}
+			results := func(aggs []AggFuncExecExpression) [][]*vector.Vector {
+				flushed := make([][]*vector.Vector, len(aggs))
+				for i, expr := range aggs {
+					exec, err := MakeGroupAgg(mp, expr.aggID, false, nil, nil, arg.typ)
+					require.NoError(t, err)
+					require.NoError(t, exec.GroupGrow(groups))
+					for offset := 0; offset < rows; offset += AggBatchSize {
+						require.NoError(t, exec.BatchFill(offset, ids[offset:min(offset+AggBatchSize, rows)], []*vector.Vector{input}))
+					}
+					flushed[i], err = exec.Flush()
+					require.NoError(t, err)
+					exec.Free()
+				}
+				return flushed
+			}
+			want := results(aggs)
+			got, err := run.Outputs(mp, results(run.Run))
+			require.NoError(t, err)
+			for chunk := range want[0] {
+				if arg.typ.Oid == types.T_float32 || arg.typ.Oid == types.T_float64 {
+					// The SUM adds the rows in another order than the AVG
+					// executor: the last bits of a float may differ.
+					w, g := want[0][chunk], got[0][chunk]
+					require.Equal(t, w.Length(), g.Length())
+					for i, v := range vector.MustFixedColNoTypeCheck[float64](w)[:w.Length()] {
+						require.Equal(t, w.IsNull(uint64(i)), g.IsNull(uint64(i)))
+						if !w.IsNull(uint64(i)) {
+							require.InEpsilon(t, v, vector.MustFixedColNoTypeCheck[float64](g)[i], 1e-12)
+						}
+					}
+				} else {
+					requireSameAvgVector(t, want[0][chunk], got[0][chunk])
+				}
+				want[0][chunk].Free(mp)
+				got[0][chunk].Free(mp)
+			}
+			input.Free(mp)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+	// Every integer and float, and DECIMAL64 of up to 16 digits.
+	require.Greater(t, derived, 10)
 }
