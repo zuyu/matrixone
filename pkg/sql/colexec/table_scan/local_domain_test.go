@@ -310,6 +310,8 @@ func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 	}
 }
 
+// A batch's domains run one after another in localDomainOrder: each tests
+// only the rows the earlier ones kept, and counts those.
 func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 	for _, count := range []int{1, 2} {
 		t.Run(fmt.Sprintf("domains=%d", count), func(t *testing.T) {
@@ -321,7 +323,8 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 			input.SetRowCount(4)
 			t.Cleanup(func() { input.Clean(proc.Mp()) })
 			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, 4)}}
-			want := []bool{true, true, true, false}
+			// Every domain's filter has the same size, so they run in order.
+			kept := []bool{true, true, true, true}
 			for i := range count {
 				domain, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 1, 1, 1000000)
 				t.Cleanup(domain.Close)
@@ -333,21 +336,25 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 				source.Complete(false)
 				bloom, _, err := domain.Wait(proc.Ctx)
 				require.NoError(t, err)
-				probe := localDomainProbeState{domain: domain, bloom: bloom, mask: make([]uint8, 4), tested: runtimefilter.LocalDomainBatchRows - 4}
-				rejected := int64(0)
+				tested, rejected := int64(0), int64(0)
 				for row := range 4 {
+					if !kept[row] {
+						continue
+					}
 					// Scalar membership is the independent mask-consumer oracle;
 					// Bloom false positives remain permitted.
 					key := testutil.MakeInt64Vector([]int64{vector.MustFixedColNoTypeCheck[int64](input.Vecs[0])[row]}, nil, proc.Mp())
 					member := make([]uint8, 1)
 					require.True(t, bloom.TestFixedVectorInto(key, member))
 					key.Free(proc.Mp())
-					keep := row != 3 && member[0] == 1
-					want[row] = want[row] && keep
-					if !keep {
+					tested++
+					if keep := row != 3 && member[0] == 1; !keep {
+						kept[row] = false
 						rejected++
 					}
 				}
+				// Each domain reaches LocalDomainBatchRows tested rows on this batch.
+				probe := localDomainProbeState{domain: domain, bloom: bloom, mask: make([]uint8, 4), tested: runtimefilter.LocalDomainBatchRows - tested}
 				scan.ctr.domainProbes = append(scan.ctr.domainProbes, probe)
 				t.Cleanup(func() { require.Equal(t, rejected, scan.ctr.domainProbes[i].rejected) })
 			}
@@ -355,7 +362,7 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, all)
 			var expected []int64
-			for row, keep := range want {
+			for row, keep := range kept {
 				if keep {
 					expected = append(expected, int64(row))
 				}
@@ -572,4 +579,75 @@ func TestLocalDomainFallbackTakesOverWhenPreferredStopsFiltering(t *testing.T) {
 	require.EqualValues(t, 2*rows, fallback.tested)
 	require.EqualValues(t, rows, preferred.tested)
 	require.EqualValues(t, 2*rows, preferred.bypassed)
+}
+
+// The smaller filter runs first, and a larger one tests only the rows it
+// kept; the rows selected are those both filters keep.
+func TestLocalDomainSmallFilterFirst(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetMessageBoard(message.NewMessageBoard())
+	t.Cleanup(proc.Free)
+	const rows = 64
+	values := make([]int64, rows)
+	for i := range values {
+		values[i] = int64(i)
+	}
+	input := batch.NewWithSize(2)
+	input.Vecs[0] = testutil.MakeInt64Vector(values, nil, proc.Mp())
+	input.Vecs[1] = testutil.MakeInt64Vector(values, nil, proc.Mp())
+	input.SetRowCount(rows)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	newProbe := func(column int, sized int64, keys []int64) localDomainProbeState {
+		domain, _ := runtimefilter.NewLocalDomain(types.T_int64, sized, 1, 1, 100_000_000)
+		t.Cleanup(domain.Close)
+		source, err := domain.Begin(proc, 0, 1)
+		require.NoError(t, err)
+		vec := testutil.MakeInt64Vector(keys, nil, proc.Mp())
+		t.Cleanup(func() { vec.Free(proc.Mp()) })
+		require.NoError(t, source.AddVector(proc.Ctx, vec, vec.Length()))
+		source.Complete(false)
+		bloom, _, err := domain.Wait(proc.Ctx)
+		require.NoError(t, err)
+		return localDomainProbeState{domain: domain, bloom: bloom, column: column, mask: make([]uint8, rows)}
+	}
+	// The large filter keeps even values, the small one multiples of 4 below 32.
+	var even, quarter []int64
+	for v := int64(0); v < rows; v += 2 {
+		even = append(even, v)
+		if v%4 == 0 && v < 32 {
+			quarter = append(quarter, v)
+		}
+	}
+	large, small := newProbe(1, 200_000, even), newProbe(0, 64, quarter)
+	require.NotNil(t, large.bloom)
+	require.NotNil(t, small.bloom)
+	require.Greater(t, large.bloom.Bytes(), small.bloom.Bytes())
+	scan := &TableScan{ctr: container{domainRows: make([]int64, 0, rows),
+		domainProbes: []localDomainProbeState{large, small}}}
+	require.Equal(t, []int{1, 0}, scan.localDomainOrder())
+
+	verdict := func(p localDomainProbeState, column int) []uint8 {
+		out := make([]uint8, rows)
+		require.True(t, p.bloom.TestFixedVectorInto(input.Vecs[column], out))
+		return out
+	}
+	byLarge, bySmall := verdict(large, 1), verdict(small, 0)
+	var want []int64
+	keptBySmall := int64(0)
+	for row := range rows {
+		if bySmall[row] != 0 {
+			keptBySmall++
+			if byLarge[row] != 0 {
+				want = append(want, int64(row))
+			}
+		}
+	}
+	require.Less(t, 2*keptBySmall, int64(rows), "the large filter must take the selection path")
+	got, all, err := scan.selectLocalDomains(proc, input)
+	require.NoError(t, err)
+	require.False(t, all)
+	require.Equal(t, want, got)
+	require.EqualValues(t, rows, scan.ctr.domainProbes[1].tested, "the small filter tests the batch")
+	require.Equal(t, keptBySmall, scan.ctr.domainProbes[0].tested, "the large filter tests what the small one kept")
+	require.Equal(t, keptBySmall-int64(len(want)), scan.ctr.domainProbes[0].rejected)
 }

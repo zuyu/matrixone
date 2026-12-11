@@ -63,8 +63,10 @@ type container struct {
 	domainSources             []localDomainSourceState
 	domainProbes              []localDomainProbeState
 	domainRows                []int64
-	domainsReady              bool
-	domainEmpty               bool
+	// domainOrder is localDomainOrder's scratch.
+	domainOrder  []int
+	domainsReady bool
+	domainEmpty  bool
 	// selection is the scan's selected-output machinery (selection.go).
 	selection selectionState
 }

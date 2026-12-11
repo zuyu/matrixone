@@ -417,3 +417,55 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 		})
 	}
 }
+
+// Testing a selection answers each selected row as testing the whole vector
+// does, NULLs included, for every integer width.
+func TestBlockedFilterTestSelsMatchesWholeVector(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint64} {
+		typ := oid.ToType()
+		f := newTestBlockedFilter(t, 1<<10)
+		added := vector.NewVec(typ, mp)
+		probe := vector.NewVec(typ, mp)
+		for i := 0; i < 3000; i++ {
+			v := int64(i % 120)
+			require.NoError(t, vector.AppendAny(added, castTestKey(oid, v), false, mp))
+			require.NoError(t, vector.AppendAny(probe, castTestKey(oid, (v*7)%127), i%11 == 0, mp))
+		}
+		require.True(t, f.AddVector(added))
+		whole := make([]uint8, probe.Length())
+		require.True(t, f.TestFixedVectorInto(probe, whole))
+		var sels []int64
+		for i := 0; i < probe.Length(); i += 1 + i%3 {
+			sels = append(sels, int64(i))
+		}
+		got := make([]uint8, len(sels))
+		require.True(t, f.TestFixedVectorSelsInto(probe, sels, got), oid.String())
+		for j, row := range sels {
+			require.Equal(t, whole[row], got[j], "%s row %d", oid, row)
+		}
+		require.False(t, f.TestFixedVectorSelsInto(probe, []int64{int64(probe.Length())}, got), "a row out of range is refused")
+		require.False(t, f.TestFixedVectorSelsInto(probe, sels, got[:len(sels)-1]), "a short result is refused")
+		require.True(t, f.TestFixedVectorSelsInto(probe, nil, nil))
+		added.Free(mp)
+		probe.Free(mp)
+	}
+	present, err := vector.NewConstFixed[int64](types.T_int64.ToType(), 42, 3, mp)
+	require.NoError(t, err)
+	defer present.Free(mp)
+	require.False(t, newTestBlockedFilter(t, 1<<10).TestFixedVectorSelsInto(present, []int64{0}, make([]uint8, 1)), "a constant takes the whole-vector test")
+}
+
+func castTestKey(oid types.T, v int64) any {
+	switch oid {
+	case types.T_int8:
+		return int8(v)
+	case types.T_int16:
+		return int16(v)
+	case types.T_int32:
+		return int32(v)
+	case types.T_uint64:
+		return uint64(v)
+	}
+	return v
+}

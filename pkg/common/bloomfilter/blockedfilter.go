@@ -232,6 +232,59 @@ func (f *BlockedFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bo
 	return true
 }
 
+// TestFixedVectorSelsInto is TestFixedVectorInto for the rows sels of a
+// non-constant integer vector: result[j] answers row sels[j]. It tests only
+// those rows, so a scan that has already rejected most of a batch with one
+// filter does not probe a second, larger one for the rest. It returns false,
+// writing nothing, for any other vector, a short result or a row out of range.
+func (f *BlockedFilter) TestFixedVectorSelsInto(v *vector.Vector, sels []int64, result []uint8) bool {
+	keys, nulls, n, ok := blockedFilterInput(v)
+	if !ok || v.IsConst() || len(result) < len(sels) {
+		return false
+	}
+	for _, row := range sels {
+		if row < 0 || row >= int64(n) {
+			return false
+		}
+	}
+	result = result[:len(sels)]
+	switch v.GetType().TypeSize() {
+	case 1:
+		blockedFilterTestSels(f.blocks, blockedFilterKeys[int8](keys, n), sels, result)
+	case 2:
+		blockedFilterTestSels(f.blocks, blockedFilterKeys[int16](keys, n), sels, result)
+	case 4:
+		blockedFilterTestSels(f.blocks, blockedFilterKeys[int32](keys, n), sels, result)
+	case 8:
+		blockedFilterTestSels(f.blocks, blockedFilterKeys[int64](keys, n), sels, result)
+	default:
+		return false
+	}
+	if len(nulls) != 0 {
+		for j, row := range sels {
+			if blockedFilterNull(nulls, int(row)) {
+				result[j] = 0
+			}
+		}
+	}
+	return true
+}
+
+// blockedFilterTestSels gathers the keys of rows sels a chunk at a time and
+// tests them as blockedFilterTest does.
+func blockedFilterTestSels[T blockedFilterInt](blocks [][8]uint32, keys []T, sels []int64, result []uint8) {
+	var gathered [blockedFilterProbeChunk]T
+	for len(sels) > 0 {
+		chunk := sels[:min(len(sels), blockedFilterProbeChunk)]
+		g := gathered[:len(chunk)]
+		for j, row := range chunk {
+			g[j] = keys[row]
+		}
+		blockedFilterTest(blocks, g, result[:len(chunk)])
+		sels, result = sels[len(chunk):], result[len(chunk):]
+	}
+}
+
 // blockedFilterInt is a key as hashed: integers of each width, signed so
 // that they widen by sign extension.
 type blockedFilterInt interface {

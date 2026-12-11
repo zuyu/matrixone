@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -204,71 +205,125 @@ func (tableScan *TableScan) applyLocalDomains(proc *process.Process) error {
 // selectLocalDomains returns a borrowed mapping without mutating payload. The
 // reader consumes it before invoking another predicate callback.
 func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch.Batch) ([]int64, bool, error) {
+	rowCount := bat.RowCount()
 	var combined []uint8
 	var first *localDomainProbeState
-	for i := range tableScan.ctr.domainProbes {
+	// kept lists the rows no domain has rejected yet, once a second domain
+	// needs them: it tests only those, so a large filter is not probed for
+	// rows a small one already rejected (TPC-H Q7's lineitem keeps 8% of its
+	// rows by l_suppkey before its 16 MiB l_orderkey filter).
+	kept, listed := tableScan.ctr.domainRows[:0], false
+	for _, i := range tableScan.localDomainOrder() {
 		p := &tableScan.ctr.domainProbes[i]
 		if tableScan.localDomainStandby(p) {
 			continue
 		}
-		if p.pass || bat.RowCount() > len(p.mask) {
-			p.bypassed += int64(bat.RowCount())
+		if p.pass || rowCount > len(p.mask) {
+			p.bypassed += int64(rowCount)
 			continue
-		}
-		if first != nil {
-			// A second active domain needs the first domain's own count
-			// before AND changes its mask. With one domain, count and collect
-			// selected rows together in the final pass instead.
-			rejected := int64(0)
-			for _, keep := range combined {
-				if keep == 0 {
-					rejected++
-				}
-			}
-			first.recordRejections(rejected)
-			first = nil
 		}
 		vec := bat.Vecs[p.column]
-		matched := false
-		if vec.GetType().Oid == p.domain.KeyType() && ((!vec.IsConst() && vec.Length() == bat.RowCount()) || vec.IsConst() && vec.Length() > 0) {
-			matched = p.bloom.TestFixedVectorInto(vec, p.mask)
-		}
-		if !matched {
+		if vec.GetType().Oid != p.domain.KeyType() || !((!vec.IsConst() && vec.Length() == rowCount) || vec.IsConst() && vec.Length() > 0) {
 			p.pass = true
-			p.bypassed += int64(bat.RowCount())
+			p.bypassed += int64(rowCount)
 			continue
 		}
-		mask := p.mask[:bat.RowCount()]
-		if vec.IsConst() && vec.Length() != bat.RowCount() && len(mask) > 0 {
-			value := mask[0]
-			for row := range mask {
-				mask[row] = value
-			}
-		}
-		p.tested += int64(len(mask))
-		// The filter already clears NULLs (including const NULL) and
-		// broadcasts a constant over its declared logical vector length.
 		if combined == nil {
-			combined, first = mask, p
-		} else {
-			rejected := int64(0)
-			for row, keep := range mask {
-				if keep == 0 {
-					rejected++
-				}
-				combined[row] &= keep
+			if !tableScan.testLocalDomain(p, vec, rowCount) {
+				continue
 			}
-			p.recordRejections(rejected)
+			p.tested += int64(rowCount)
+			// The filter already clears NULLs (including const NULL) and
+			// broadcasts a constant over its declared logical vector length.
+			// With one domain, the final pass counts its rejections.
+			combined, first = p.mask[:rowCount], p
+			continue
 		}
+		if !listed {
+			kept, listed = appendNonZeroRows(kept, combined), true
+			first.recordRejections(int64(rowCount - len(kept)))
+		}
+		if len(kept) == 0 {
+			break
+		}
+		// With most rows still kept, gathering them costs more than testing
+		// the whole batch: p.mask then answers by row, else by kept position.
+		byKept := !vec.IsConst() && 2*len(kept) <= rowCount
+		if byKept {
+			if !p.bloom.TestFixedVectorSelsInto(vec, kept, p.mask) {
+				p.pass = true
+				p.bypassed += int64(rowCount)
+				continue
+			}
+		} else if !tableScan.testLocalDomain(p, vec, rowCount) {
+			continue
+		}
+		n := 0
+		for j, row := range kept {
+			keep := p.mask[row]
+			if byKept {
+				keep = p.mask[j]
+			}
+			if keep != 0 {
+				kept[n] = row
+				n++
+			}
+		}
+		p.tested += int64(len(kept))
+		p.recordRejections(int64(len(kept) - n))
+		kept = kept[:n]
 	}
 	if combined == nil {
 		return nil, true, nil
 	}
-	tableScan.ctr.domainRows = appendNonZeroRows(tableScan.ctr.domainRows[:0], combined)
-	if first != nil {
-		first.recordRejections(int64(len(combined) - len(tableScan.ctr.domainRows)))
+	if !listed {
+		kept = appendNonZeroRows(kept, combined)
+		first.recordRejections(int64(rowCount - len(kept)))
 	}
-	return tableScan.ctr.domainRows, len(tableScan.ctr.domainRows) == bat.RowCount(), nil
+	tableScan.ctr.domainRows = kept
+	return kept, len(kept) == rowCount, nil
+}
+
+// testLocalDomain writes p's verdict for every row of vec to p.mask. A filter
+// that cannot test vec stops filtering.
+func (tableScan *TableScan) testLocalDomain(p *localDomainProbeState, vec *vector.Vector, rowCount int) bool {
+	if !p.bloom.TestFixedVectorInto(vec, p.mask) {
+		p.pass = true
+		p.bypassed += int64(rowCount)
+		return false
+	}
+	mask := p.mask[:rowCount]
+	if vec.IsConst() && vec.Length() != rowCount && len(mask) > 0 {
+		value := mask[0]
+		for row := range mask {
+			mask[row] = value
+		}
+	}
+	return true
+}
+
+// localDomainOrder lists the scan's domain probes smallest filter first: a
+// small filter stays in cache, so it rejects rows the cheapest way before a
+// larger one tests what is left.
+func (tableScan *TableScan) localDomainOrder() []int {
+	probes := tableScan.ctr.domainProbes
+	order := slices.Grow(tableScan.ctr.domainOrder[:0], len(probes))[:len(probes)]
+	tableScan.ctr.domainOrder = order
+	for i := range order {
+		order[i] = i
+	}
+	size := func(i int) uint64 {
+		if b := probes[i].bloom; b != nil {
+			return b.Bytes()
+		}
+		return 0
+	}
+	for i := 1; i < len(probes); i++ {
+		for j := i; j > 0 && size(order[j]) < size(order[j-1]); j-- {
+			order[j], order[j-1] = order[j-1], order[j]
+		}
+	}
+	return order
 }
 
 // appendNonZeroRows appends to rows the index of every non-zero entry of mask.
