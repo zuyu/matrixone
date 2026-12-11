@@ -70,11 +70,6 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	if !analyzeRuntimeFilterJoinPolicy(n).eligible {
 		return nil
 	}
-	probe := q.Nodes[n.Children[0]]
-	if !joinBuildDomainProbe(probe, n) {
-		return nil
-	}
-
 	// Exactly one equality, between an integer probe column and a build column
 	// of the same type: the hash build then keys on that build column alone.
 	var probeCol, buildCol *planpb.Expr
@@ -98,19 +93,14 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	if equalities != 1 || probeCol == nil {
 		return nil
 	}
-	pos := probeCol.GetCol().ColPos
-	if pos < 0 || int(pos) >= len(probe.ProjectList) {
+	target, name, ok := joinBuildDomainProbeScan(q, n, probeCol.GetCol().ColPos, probeCol.Typ.Id)
+	if !ok {
 		return nil
 	}
-	scanCol := probe.ProjectList[pos].GetCol()
-	if scanCol == nil || scanCol.RelPos != 0 || scanCol.ColPos < 0 || int(scanCol.ColPos) >= len(probe.TableDef.Cols) ||
-		probe.TableDef.Cols[scanCol.ColPos].Typ.Id != probeCol.Typ.Id {
-		return nil
-	}
-	name := probe.TableDef.Cols[scanCol.ColPos].Name
+	probe := q.Nodes[target]
 
 	// The planner's build-key estimate sizes the filter before the build runs.
-	rows := n.Stats.HashmapStats.HashmapSize
+	rows := n.Stats.GetHashmapStats().GetHashmapSize()
 	if build := q.Nodes[n.Children[1]]; rows <= 0 && build.Stats != nil {
 		rows = build.Stats.Outcnt
 	}
@@ -126,7 +116,74 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 		}
 	}
 	return &planpb.LocalRuntimeFilterDomain{SourceScanNodeId: id, SourceColumnName: buildCol.GetCol().Name, KeyType: buildCol.Typ.Id,
-		Targets: []*planpb.LocalRuntimeFilterTarget{{ScanNodeId: n.Children[0], ColumnName: name, ProbeNdv: probeNDV}}}
+		Targets: []*planpb.LocalRuntimeFilterTarget{{ScanNodeId: target, ColumnName: name, ProbeNdv: probeNDV}}}
+}
+
+// joinBuildDomainProbeScan follows a join's probe key down its probe side to
+// the scan that reads it, and returns that scan and its column. Every node on
+// the way outputs its key column unchanged from its own probe-side child, and
+// only on rows of that child carrying the value: a row the domain rejects at
+// the scan leads only to join input rows whose key is not among the build
+// keys, which the join drops anyway (TPC-H Q10's customer sits below its join
+// with nation). A node whose expressions could fail on a rejected row stops
+// the walk, as does any node that could change which rows reach the join
+// other than by their key.
+func joinBuildDomainProbeScan(q *planpb.Query, join *planpb.Node, pos, typ int32) (int32, string, bool) {
+	id := join.Children[0]
+	for depth := 0; depth < 128; depth++ {
+		if id < 0 || int(id) >= len(q.Nodes) {
+			return 0, "", false
+		}
+		n := q.Nodes[id]
+		if n == nil || pos < 0 || int(pos) >= len(n.ProjectList) || n.ProjectList[pos] == nil {
+			return 0, "", false
+		}
+		col := n.ProjectList[pos].GetCol()
+		if col == nil || n.ProjectList[pos].Typ.Id != typ {
+			return 0, "", false
+		}
+		if n.NodeType == planpb.Node_TABLE_SCAN {
+			if !joinBuildDomainProbe(n, join) || col.RelPos != 0 || col.ColPos < 0 ||
+				int(col.ColPos) >= len(n.TableDef.Cols) || n.TableDef.Cols[col.ColPos].Typ.Id != typ {
+				return 0, "", false
+			}
+			return id, n.TableDef.Cols[col.ColPos].Name, true
+		}
+		if col.RelPos != 0 || len(n.Children) == 0 || !joinBuildDomainPassThrough(n) {
+			return 0, "", false
+		}
+		id, pos = n.Children[0], col.ColPos
+	}
+	return 0, "", false
+}
+
+// joinBuildDomainPassThrough admits a node between a join and its probe scan:
+// it outputs rows of its first child only, its expressions are total and its
+// projections are plain columns. An INNER join keeps a probe row only when it
+// matches; a LEFT join keeps every probe row, SEMI and ANTI keep a subset. A
+// right join (IsRightJoin) builds its hash table from the first child, which
+// would put the scan's wait inside another build; it stops the walk.
+func joinBuildDomainPassThrough(n *planpb.Node) bool {
+	if n.Limit != nil || n.Offset != nil || !LocalDomainPredicatesAreTotal(n.FilterList) {
+		return false
+	}
+	for _, projected := range n.ProjectList {
+		if projected == nil || projected.GetCol() == nil {
+			return false
+		}
+	}
+	switch n.NodeType {
+	case planpb.Node_PROJECT, planpb.Node_FILTER:
+		return len(n.Children) == 1
+	case planpb.Node_JOIN:
+		switch n.JoinType {
+		case planpb.Node_INNER, planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI:
+		default:
+			return false
+		}
+		return !n.IsRightJoin && len(n.Children) == 2 && LocalDomainPredicatesAreTotal(n.OnList)
+	}
+	return false
 }
 
 // joinBuildDomainNode admits the plan nodes a join-build domain may sit among.

@@ -144,12 +144,6 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 			q.Nodes[0].RuntimeFilterProbeList = append(q.Nodes[0].RuntimeFilterProbeList,
 				&planpb.RuntimeFilterSpec{Tag: 2, Expr: GetColExpr(typ, 0, 1), NotOnPk: true})
 		}},
-		{name: "probe is not a scan", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
-			filter := &planpb.Node{NodeId: 3, NodeType: planpb.Node_FILTER, Children: []int32{0},
-				ProjectList: q.Nodes[0].ProjectList, Stats: q.Nodes[0].Stats}
-			q.Nodes = append(q.Nodes, filter)
-			q.Nodes[2].Children[0] = 3
-		}},
 		{name: "total probe predicate", joinType: planpb.Node_INNER, admitted: true, change: func(q *planpb.Query) {
 			q.Nodes[0].FilterList = []*planpb.Expr{makePlan2BoolConstExprWithType(true)}
 		}},
@@ -198,6 +192,98 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 			require.Equal(t, int32(0), target.ScanNodeId, "only the join's own probe scan")
 			require.Equal(t, "key", target.ColumnName)
 			require.Equal(t, float64(100000), target.ProbeNdv)
+		})
+	}
+}
+
+// joinDomainTestDeepProbe puts node 4 between join 2 and its probe scan 0:
+// either a FILTER or PROJECT over the scan, or a JOIN of the scan (its probe)
+// with scan 3 on fact.other = dim2.key. Scan 3 is as large as the fact scan, so
+// join 4 plans no domain of its own.
+func joinDomainTestDeepProbe(q *planpb.Query, nodeType planpb.Node_NodeType, joinType planpb.Node_JoinType) *planpb.Node {
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	dim2 := proto.Clone(q.Nodes[1]).(*planpb.Node)
+	dim2.NodeId, dim2.Stats = 3, &planpb.Stats{Outcnt: 100000, TableCnt: 100000}
+	mid := &planpb.Node{NodeId: 4, NodeType: nodeType, JoinType: joinType, Children: []int32{0},
+		ProjectList: []*planpb.Expr{GetColExpr(typ, 0, 0), GetColExpr(typ, 0, 1)},
+		Stats:       &planpb.Stats{Outcnt: 100000}}
+	if nodeType == planpb.Node_JOIN {
+		mid.Children = []int32{0, 3}
+		mid.OnList = []*planpb.Expr{makeRuntimeFilterTestEq(typ, 0, 1, 1, 0)}
+	}
+	q.Nodes = append(q.Nodes, dim2, mid)
+	q.Nodes[2].Children[0] = 4
+	return mid
+}
+
+// A probe row whose key is not among the build keys yields, through nodes that
+// pass the key column unchanged from their probe-side rows, only join input
+// the join drops: the domain may reject it at the scan below them.
+func TestJoinBuildLocalDomainDeepProbe(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	narrow := types.New(types.T_decimal64, 1, 0)
+	fallible, err := makePlan2CastExpr(context.Background(), GetColExpr(typ, 0, 1), makePlan2Type(&narrow))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		nodeType planpb.Node_NodeType
+		joinType planpb.Node_JoinType
+		change   func(mid *planpb.Node)
+		admitted bool
+	}{
+		{name: "filter", nodeType: planpb.Node_FILTER, admitted: true},
+		{name: "total filter predicate", nodeType: planpb.Node_FILTER, admitted: true, change: func(mid *planpb.Node) {
+			mid.FilterList = []*planpb.Expr{makePlan2BoolConstExprWithType(true)}
+		}},
+		{name: "fallible filter predicate must still run", nodeType: planpb.Node_FILTER, change: func(mid *planpb.Node) {
+			mid.FilterList = []*planpb.Expr{DeepCopyExpr(fallible)}
+		}},
+		{name: "project", nodeType: planpb.Node_PROJECT, admitted: true},
+		{name: "computed projection must still run", nodeType: planpb.Node_PROJECT, change: func(mid *planpb.Node) {
+			mid.ProjectList = append(mid.ProjectList, DeepCopyExpr(fallible))
+		}},
+		{name: "limit", nodeType: planpb.Node_PROJECT, change: func(mid *planpb.Node) {
+			mid.Limit = makePlan2Int64ConstExprWithType(1)
+		}},
+		{name: "aggregate", nodeType: planpb.Node_AGG},
+		{name: "inner join", nodeType: planpb.Node_JOIN, joinType: planpb.Node_INNER, admitted: true},
+		{name: "left join", nodeType: planpb.Node_JOIN, joinType: planpb.Node_LEFT, admitted: true},
+		{name: "semi join", nodeType: planpb.Node_JOIN, joinType: planpb.Node_SEMI, admitted: true},
+		{name: "anti join", nodeType: planpb.Node_JOIN, joinType: planpb.Node_ANTI, admitted: true},
+		{name: "right join builds on the scan", nodeType: planpb.Node_JOIN, joinType: planpb.Node_INNER, change: func(mid *planpb.Node) {
+			mid.IsRightJoin = true
+		}},
+		{name: "outer join", nodeType: planpb.Node_JOIN, joinType: planpb.Node_OUTER},
+		{name: "mark join", nodeType: planpb.Node_JOIN, joinType: planpb.Node_MARK},
+		{name: "key from the join's build side", nodeType: planpb.Node_JOIN, joinType: planpb.Node_INNER, change: func(mid *planpb.Node) {
+			mid.ProjectList[0] = GetColExpr(typ, 1, 0)
+		}},
+		{name: "fallible join condition must still run", nodeType: planpb.Node_JOIN, joinType: planpb.Node_INNER, change: func(mid *planpb.Node) {
+			mid.OnList = append(mid.OnList, DeepCopyExpr(fallible))
+		}},
+		{name: "fallible join filter must still run", nodeType: planpb.Node_JOIN, joinType: planpb.Node_INNER, change: func(mid *planpb.Node) {
+			mid.FilterList = []*planpb.Expr{DeepCopyExpr(fallible)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := joinDomainTestQuery(planpb.Node_INNER, false)
+			mid := joinDomainTestDeepProbe(q, tc.nodeType, tc.joinType)
+			if tc.change != nil {
+				tc.change(mid)
+			}
+			before := proto.Clone(q).(*planpb.Query)
+			domains := LocalRuntimeFilterDomains(q, func(*planpb.Node, string) float64 { return 100000 })
+			require.True(t, proto.Equal(before, q), "analysis changes no join, estimate or wait")
+			if !tc.admitted {
+				require.Empty(t, domains)
+				return
+			}
+			require.Len(t, domains, 1)
+			require.Equal(t, int32(2), domains[0].SourceScanNodeId)
+			require.Len(t, domains[0].Targets, 1)
+			require.Equal(t, int32(0), domains[0].Targets[0].ScanNodeId, "the scan below node 4")
+			require.Equal(t, "key", domains[0].Targets[0].ColumnName)
+			require.Len(t, ValidLocalRuntimeFilterDomains(withDomains(q, domains)), 1, "compile revalidates it")
 		})
 	}
 }
@@ -320,7 +406,7 @@ func TestJoinBuildLocalDomainQ21(t *testing.T) {
 		}
 		require.Len(t, domain.Targets, 1)
 		probe := q.Nodes[domain.Targets[0].ScanNodeId]
-		require.Equal(t, join.Children[0], domain.Targets[0].ScanNodeId, "a domain targets its join's probe child")
+		require.Equal(t, join.Children[0], domain.Targets[0].ScanNodeId, "Q21's domains target their joins' own probe scans")
 		require.Empty(t, probe.RuntimeFilterProbeList)
 		if probe.TableDef.Name == "lineitem" && join.IsRightJoin {
 			require.Equal(t, "l_orderkey", domain.Targets[0].ColumnName)
