@@ -17,6 +17,7 @@ package table_scan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -310,14 +311,24 @@ func TestLocalDomainProbeConstantAndShape(t *testing.T) {
 	}
 }
 
+// One domain over a column without NULLs takes AppendFixedVectorSels; with a
+// NULL, or two domains, the masks. Every route keeps the same rows and counts.
 func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
-	for _, count := range []int{1, 2} {
-		t.Run(fmt.Sprintf("domains=%d", count), func(t *testing.T) {
+	for _, c := range []struct {
+		count    int
+		nullable bool
+	}{{1, true}, {1, false}, {2, true}, {2, false}} {
+		count := c.count
+		t.Run(fmt.Sprintf("domains=%d/nullable=%t", c.count, c.nullable), func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			proc.SetMessageBoard(message.NewMessageBoard())
 			t.Cleanup(proc.Free)
 			input := batch.NewWithSize(1)
-			input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2, 3, 0}, []uint64{3}, proc.Mp())
+			var nulls []uint64
+			if c.nullable {
+				nulls = []uint64{3}
+			}
+			input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 2, 3, 0}, nulls, proc.Mp())
 			input.SetRowCount(4)
 			t.Cleanup(func() { input.Clean(proc.Mp()) })
 			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, 4)}}
@@ -342,7 +353,7 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 					member := make([]uint8, 1)
 					require.True(t, bloom.TestFixedVectorInto(key, member))
 					key.Free(proc.Mp())
-					keep := row != 3 && member[0] == 1
+					keep := (!c.nullable || row != 3) && member[0] == 1
 					want[row] = want[row] && keep
 					if !keep {
 						rejected++
@@ -353,7 +364,7 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 			}
 			rows, all, err := scan.selectLocalDomains(proc, input)
 			require.NoError(t, err)
-			require.False(t, all)
+			require.Equal(t, !slices.Contains(want, false), all)
 			var expected []int64
 			for row, keep := range want {
 				if keep {
@@ -368,16 +379,26 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 			_, all, err = scan.selectLocalDomains(proc, input)
 			require.NoError(t, err)
 			require.True(t, all, "the next batch must bypass even NULL rejection")
+			_, all, err = scan.selectLocalDomains(proc, input)
+			require.NoError(t, err)
+			require.True(t, all)
 			for _, p := range scan.ctr.domainProbes {
-				require.EqualValues(t, 4, p.bypassed)
+				require.EqualValues(t, 8, p.bypassed)
 			}
 		})
 	}
 }
 
 func BenchmarkLocalDomainMaskConsumer(b *testing.B) {
-	for _, nullable := range []bool{false, true} {
-		b.Run(fmt.Sprintf("nullable=%t", nullable), func(b *testing.B) {
+	// runs repeats each key over four rows, as a scan sorted on the key does;
+	// otherwise the keys cycle and never repeat in a row.
+	for _, c := range []struct{ nullable, runs bool }{{false, false}, {true, false}, {false, true}} {
+		nullable := c.nullable
+		key := func(row int) int32 { return int32(row % 4) }
+		if c.runs {
+			key = func(row int) int32 { return int32(row / 4) }
+		}
+		b.Run(fmt.Sprintf("nullable=%t/runs=%t", nullable, c.runs), func(b *testing.B) {
 			proc := testutil.NewProcess(b)
 			proc.SetMessageBoard(message.NewMessageBoard())
 			b.Cleanup(proc.Free)
@@ -397,7 +418,7 @@ func BenchmarkLocalDomainMaskConsumer(b *testing.B) {
 			b.Cleanup(func() { input.Clean(proc.Mp()) })
 			const rows = runtimefilter.LocalDomainBatchRows
 			for row := range rows {
-				require.NoError(b, vector.AppendFixed(input.Vecs[0], int32(row%4), nullable && row%7 == 0, proc.Mp()))
+				require.NoError(b, vector.AppendFixed(input.Vecs[0], key(row), nullable && row%7 == 0, proc.Mp()))
 			}
 			input.SetRowCount(rows)
 			scan := &TableScan{ctr: container{domainRows: make([]int64, 0, rows), domainProbes: []localDomainProbeState{{domain: domain, bloom: bloom, mask: make([]uint8, rows)}}}}

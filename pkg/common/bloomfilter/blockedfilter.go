@@ -16,6 +16,7 @@ package bloomfilter
 
 import (
 	"math/bits"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -230,6 +231,108 @@ func (f *BlockedFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bo
 		}
 	}
 	return true
+}
+
+// AppendFixedVectorSels appends to sels, in increasing order, the row of each
+// value of an integer vector that may have been added: the rows
+// TestFixedVectorInto would mark 1, without the mask. It returns sels and
+// false, appending nothing, for any other vector, a constant or a vector with
+// NULLs; the caller then takes TestFixedVectorInto.
+func (f *BlockedFilter) AppendFixedVectorSels(v *vector.Vector, sels []int64) ([]int64, bool) {
+	if v == nil || v.IsConst() {
+		return sels, false
+	}
+	keys, nulls, n, ok := blockedFilterInput(v)
+	if !ok {
+		return sels, false
+	}
+	for _, w := range nulls {
+		if w != 0 {
+			return sels, false
+		}
+	}
+	if n == 0 {
+		return sels, true
+	}
+	switch v.GetType().TypeSize() {
+	case 1:
+		return blockedFilterSels(f.blocks, blockedFilterKeys[int8](keys, n), sels), true
+	case 2:
+		return blockedFilterSels(f.blocks, blockedFilterKeys[int16](keys, n), sels), true
+	case 4:
+		return blockedFilterSels(f.blocks, blockedFilterKeys[int32](keys, n), sels), true
+	case 8:
+		return blockedFilterSels(f.blocks, blockedFilterKeys[int64](keys, n), sels), true
+	}
+	return sels, false
+}
+
+// blockedFilterSels is blockedFilterTest that appends the rows kept instead of
+// writing a verdict per row. Its first pass records where each run of equal
+// keys starts, and the last pass appends a kept run's rows, eight row numbers
+// written at a time and the output advanced by the run's length: there is
+// neither a pass that copies each run's verdict back over its rows nor one
+// that turns the verdicts into rows (measured 1.69 vs 1.43 ns per row with a
+// 32 MiB filter, on a sorted key with runs of 1 to 7 rows). Keys that seldom
+// repeat take one pass per chunk that tests each key, then AppendNonZeroRows'
+// pass.
+func blockedFilterSels[T blockedFilterInt](blocks [][8]uint32, keys []T, sels []int64) []int64 {
+	var hashes [blockedFilterProbeChunk]uint64
+	var start [blockedFilterProbeChunk + 1]uint16
+	var found [blockedFilterProbeChunk]uint8
+	base := len(sels)
+	// Up to seven slots past the last kept row are written and dropped.
+	sels = slices.Grow(sels, len(keys)+8)
+	out := sels[base : base+len(keys)+8]
+	m := 0
+	runs := true
+	for off := 0; off < len(keys); off += blockedFilterProbeChunk {
+		chunk := keys[off:min(off+blockedFilterProbeChunk, len(keys))]
+		row := int64(off)
+		if !runs {
+			// These keys seldom repeat: test each, then turn the verdicts
+			// into rows eight at a time.
+			blockedFilterTestKeys(blocks, chunk, found[:len(chunk)])
+			m += len(appendNonZeroRowsFrom(out[m:m], found[:len(chunk)], row))
+			continue
+		}
+		// A key's slot takes the row of its run's first key; a repeat writes
+		// the next slot, which the next run's first key overwrites.
+		n, prev := 0, ^chunk[0]
+		for i, k := range chunk {
+			hashes[n] = uint64(int64(k))
+			start[n] = uint16(i)
+			next := 0
+			if k != prev {
+				next = 1
+			}
+			n += next
+			prev = k
+		}
+		start[n] = uint16(len(chunk))
+		for i, k := range hashes[:n] {
+			hashes[i] = blockedFilterHash(k)
+		}
+		blockedFilterTestHashes(blocks, hashes[:n], found[:n])
+		for j, keep := range found[:n] {
+			first, length := row+int64(start[j]), int(start[j+1]-start[j])
+			if length > 8 {
+				if keep != 0 {
+					for r := range int64(length) {
+						out[m] = first + r
+						m++
+					}
+				}
+				continue
+			}
+			o := (*[8]int64)(out[m : m+8])
+			o[0], o[1], o[2], o[3] = first, first+1, first+2, first+3
+			o[4], o[5], o[6], o[7] = first+4, first+5, first+6, first+7
+			m += length & -int(keep)
+		}
+		runs = n*2 <= len(chunk)
+	}
+	return sels[:base+m]
 }
 
 // blockedFilterInt is a key as hashed: integers of each width, signed so

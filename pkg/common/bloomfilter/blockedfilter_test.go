@@ -417,3 +417,104 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 		})
 	}
 }
+
+// AppendFixedVectorSels appends exactly the rows TestFixedVectorInto marks,
+// after any rows already in sels, whatever the shape of the keys: runs of
+// equal keys shorter and longer than eight rows, keys that do not repeat, a
+// batch that turns from runs to distinct keys, and lengths that are not a
+// multiple of the chunk.
+func TestBlockedFilterAppendSelsMatchesMask(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewPCG(5, 5))
+	shapes := map[string]func(n int) []int64{
+		"runs": func(n int) []int64 {
+			keys := make([]int64, 0, n+40)
+			for j := 0; len(keys) < n; j++ {
+				for r := 1 + rng.IntN(7); r > 0; r-- {
+					keys = append(keys, int64(j*3))
+				}
+			}
+			return keys[:n]
+		},
+		"long runs": func(n int) []int64 {
+			keys := make([]int64, 0, n+40)
+			for j := 0; len(keys) < n; j++ {
+				for r := 1 + rng.IntN(30); r > 0; r-- {
+					keys = append(keys, int64(j*3))
+				}
+			}
+			return keys[:n]
+		},
+		"distinct": func(n int) []int64 {
+			keys := make([]int64, n)
+			for i := range keys {
+				keys[i] = rng.Int64N(1 << 20)
+			}
+			return keys
+		},
+		"runs then distinct": func(n int) []int64 {
+			keys := make([]int64, n)
+			for i := range keys {
+				if i < 1500 {
+					keys[i] = int64(i / 4)
+				} else {
+					keys[i] = rng.Int64N(1 << 20)
+				}
+			}
+			return keys
+		},
+	}
+	f := newTestBlockedFilter(t, 1<<16)
+	for i := int64(0); i < 1<<16; i++ {
+		require.True(t, f.AddVector(blockedFilterVector(t, mp, types.T_int64, []int64{rng.Int64N(1 << 20)}, nil)))
+	}
+	for name, shape := range shapes {
+		for _, n := range []int{0, 1, 7, 1023, 1025, 3000, 8192} {
+			keys := shape(n)
+			for _, oid := range []types.T{types.T_int16, types.T_int32, types.T_int64, types.T_uint32} {
+				vec := vector.NewVec(oid.ToType(), mp)
+				for _, k := range keys {
+					require.NoError(t, vector.AppendAny(vec, selsTestKey(oid, k), false, mp))
+				}
+				mask := make([]uint8, n)
+				require.True(t, f.TestFixedVectorInto(vec, mask))
+				want := []int64{-1, -2}
+				for row, keep := range mask {
+					if keep != 0 {
+						want = append(want, int64(row))
+					}
+				}
+				got, ok := f.AppendFixedVectorSels(vec, []int64{-1, -2})
+				require.True(t, ok)
+				require.Equal(t, want, got, "%s, %d rows, %s", name, n, oid.String())
+				vec.Free(mp)
+			}
+		}
+	}
+
+	// A constant or a vector with NULLs takes the mask route.
+	nulls := blockedFilterVector(t, mp, types.T_int64, []int64{1, 2, 3}, func(i int) bool { return i == 1 })
+	sels, ok := f.AppendFixedVectorSels(nulls, nil)
+	require.False(t, ok)
+	require.Empty(t, sels)
+	constant, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 3, mp)
+	require.NoError(t, err)
+	t.Cleanup(func() { constant.Free(mp) })
+	_, ok = f.AppendFixedVectorSels(constant, nil)
+	require.False(t, ok)
+	_, ok = f.AppendFixedVectorSels(vector.NewVec(types.T_varchar.ToType(), mp), nil)
+	require.False(t, ok)
+}
+
+// selsTestKey converts v to the Go type of an integer oid.
+func selsTestKey(oid types.T, v int64) any {
+	switch oid {
+	case types.T_int16:
+		return int16(v)
+	case types.T_int32:
+		return int32(v)
+	case types.T_uint32:
+		return uint32(v)
+	}
+	return v
+}

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package table_scan
+package bloomfilter
 
 import (
 	"fmt"
@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// nonZeroRowsReference is the obvious per-row loop appendNonZeroRows replaces.
+// nonZeroRowsReference is the obvious per-row loop AppendNonZeroRows replaces.
 func nonZeroRowsReference(rows []int64, mask []uint8) []int64 {
 	for row, keep := range mask {
 		if keep != 0 {
@@ -49,7 +49,7 @@ func TestAppendNonZeroRows(t *testing.T) {
 			}
 			for _, prefix := range [][]int64{nil, {-1, -2}} {
 				want := nonZeroRowsReference(append([]int64(nil), prefix...), mask)
-				got := appendNonZeroRows(append([]int64(nil), prefix...), mask)
+				got := AppendNonZeroRows(append([]int64(nil), prefix...), mask)
 				require.True(t, slices.Equal(want, got), "n=%d keep=%v prefix=%v: want %v got %v", n, keep, prefix, want, got)
 			}
 		}
@@ -60,7 +60,7 @@ func TestAppendNonZeroRowsReusesCapacity(t *testing.T) {
 	mask := make([]uint8, 100)
 	mask[3], mask[64], mask[99] = 1, 1, 1
 	rows := make([]int64, 0, len(mask))
-	got := appendNonZeroRows(rows, mask)
+	got := AppendNonZeroRows(rows, mask)
 	require.Equal(t, []int64{3, 64, 99}, got)
 	require.Equal(t, &rows[:1][0], &got[0], "must not reallocate when capacity suffices")
 }
@@ -88,7 +88,7 @@ func BenchmarkAppendNonZeroRows(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("keep=%v/branchfree", keep), func(b *testing.B) {
 			for i := range b.N {
-				out = appendNonZeroRows(out[:0], set[i%masks])
+				out = AppendNonZeroRows(out[:0], set[i%masks])
 			}
 		})
 	}
