@@ -19,8 +19,10 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -757,6 +759,55 @@ func TestMPoolShrink(t *testing.T) {
 		mp.Free(bs)
 		require.Zero(t, charged)
 	})
+}
+
+// A backing snapshot taken while Shrink runs never credits both blocks. The
+// test stops Shrink after realloc, at the lock of the allocation details.
+func TestMPoolShrinkBackingTransition(t *testing.T) {
+	const size, kept = 64 << 10, 40 << 10
+	registry, account := newTestAllocationAccount(t, size+kept, 1)
+	mp := MustNew("shrink-transition")
+	defer DeleteMPool(mp)
+	mp.EnableDetailRecording()
+	bs, err := mp.AllocAccounted(size, account, testAllocationOwner, testAllocationSite)
+	require.NoError(t, err)
+	view, err := mp.WithAccount(account, testAllocationOwner, testAllocationSite, AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	headroom, err := view.ReserveHeadroom(kept)
+	require.NoError(t, err)
+	before := registry.SnapshotBacking()
+	require.Equal(t, uint64(size), before.RetainedCapacity())
+
+	details := mp.details.Load()
+	details.mu.Lock()
+	frees := mp.stats.NumFree.Load()
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		bs, err = mp.Shrink(bs, kept, &headroom)
+		done <- err
+	}()
+	// The statistics record the free just before Shrink needs the lock.
+	reached := assert.Eventually(t, func() bool { return mp.stats.NumFree.Load() > frees }, 10*time.Second, time.Millisecond)
+	during := registry.SnapshotBacking()
+	committed, old, current := registry.CommittedCapacity(), before.RetainedCapacity(), during.RetainedCapacity()
+	charged := account.Snapshot().Used
+	details.mu.Unlock()
+	require.NoError(t, <-done)
+	require.True(t, reached)
+	require.Zero(t, old, "the old block is retired before it can be gone")
+	require.Zero(t, current, "the new block is not credited yet")
+	require.Zero(t, committed)
+	require.Equal(t, uint64(size+kept), charged, "both blocks stay charged")
+
+	// A snapshot from the transition never gains credit for the new block.
+	require.Zero(t, before.RetainedCapacity())
+	require.Zero(t, during.RetainedCapacity())
+	require.Equal(t, uint64(kept), registry.SnapshotBacking().RetainedCapacity())
+	headroom.Release()
+	mp.Free(bs)
+	require.Zero(t, registry.CommittedCapacity())
+	finalizeTestAllocationAccount(t, registry, account)
 }
 
 func TestMPoolAccountedSealRejectsGrowth(t *testing.T) {
