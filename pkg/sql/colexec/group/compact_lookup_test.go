@@ -376,3 +376,76 @@ func TestCompactGroupAdmissionFailure(t *testing.T) {
 	_, _, err = ctr.previewCompactGroups([]*vector.Vector{vec}, 0, 1)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountSealed)
 }
+
+// TestCompactDictRuneTupleLookup: dictionary-coded Rune1 keys, as a scan of
+// TPC-H Q1's l_returnflag and l_linestatus hands them over, get the same codes
+// and groups as their plain values, and are never expanded.
+func TestCompactDictRuneTupleLookup(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	const rows = 1000
+	flags, status := []rune{'A', 'N', 'R'}, []rune{'F', 'O'}
+	plain := make([]*vector.Vector, 2)
+	coded := make([]*vector.Vector, 2)
+	for col, values := range [][]rune{flags, status} {
+		plain[col] = vector.NewVec(types.T_rune1.ToType(), mp)
+		for i := range rows {
+			require.NoError(t, vector.AppendFixed(plain[col], types.Rune1{values[(i*7+col)%len(values)]}, false, mp))
+		}
+		coded[col] = vector.NewVec(types.T_rune1.ToType(), mp)
+		ok, err := vector.EncodeDict(coded[col], plain[col], mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		t.Cleanup(func() { plain[col].Free(mp); coded[col].Free(mp) })
+	}
+	lookup := func(vecs []*vector.Vector) (*container, []uint32) {
+		ctr := &container{mp: mp}
+		ctr.hr.mp = mp
+		ctr.hr.compactRows = 2 * hashmap.UnitLimit
+		t.Cleanup(ctr.hr.Free0)
+		_, hit, err := ctr.previewCompactGroups(vecs, 10, 200)
+		require.NoError(t, err)
+		require.False(t, hit)
+		require.True(t, ctr.hr.compact.eligible)
+		return ctr, append([]uint32(nil), ctr.hr.compact.codes[:200]...)
+	}
+	_, want := lookup(plain)
+	for _, vecs := range [][]*vector.Vector{coded, {coded[0]}} {
+		ctr, got := lookup(vecs)
+		if len(vecs) == 2 {
+			require.Equal(t, want, got)
+		}
+		ids := make([]uint64, 200)
+		for i, code := range got {
+			ids[i] = uint64(code) + 1
+		}
+		ctr.hr.publishCompactGroups(ids)
+		preview, hit, err := ctr.previewCompactGroups(vecs, 10, 200)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Equal(t, ids, preview.values)
+		for _, vec := range vecs {
+			require.True(t, vec.IsDict(), "the keys stay coded")
+		}
+	}
+
+	// A dictionary entry without a compact code rejects the chunk.
+	odd := vector.NewVec(types.T_rune1.ToType(), mp)
+	defer odd.Free(mp)
+	for i := range rows {
+		require.NoError(t, vector.AppendFixed(odd, types.Rune1{[]rune{'A', 0x4e2d}[i%2]}, false, mp))
+	}
+	oddCoded := vector.NewVec(types.T_rune1.ToType(), mp)
+	defer oddCoded.Free(mp)
+	ok, err := vector.EncodeDict(oddCoded, odd, mp)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ctr := &container{mp: mp}
+	ctr.hr.mp = mp
+	ctr.hr.compactRows = 2 * hashmap.UnitLimit
+	t.Cleanup(ctr.hr.Free0)
+	_, hit, err := ctr.previewCompactGroups([]*vector.Vector{coded[0], oddCoded}, 0, 100)
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.False(t, ctr.hr.compact.eligible)
+}

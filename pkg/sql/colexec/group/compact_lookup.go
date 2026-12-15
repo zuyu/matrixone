@@ -120,6 +120,9 @@ func (ctr *container) previewCompactGroups(vecs []*vector.Vector, start, count i
 		return lookup.previewFlatTuple(vecs, start, count)
 	}
 	if len(vecs) == 2 && count > 1 && vecs[0].GetType().Oid == types.T_rune1 && vecs[1].GetType().Oid == types.T_rune1 {
+		if vecs[0].IsDict() && vecs[1].IsDict() {
+			return lookup.previewDictRuneTuple(vecs, start, count)
+		}
 		return lookup.previewRuneTuple(vecs, start, count)
 	}
 	clear(lookup.codes[:count])
@@ -207,10 +210,70 @@ func (lookup *compactGroupLookup) previewRuneTuple(vecs []*vector.Vector, start,
 	return groupInsertPreview{values: values, inserted: lookup.inserted[:count], existingOnly: true}, true, nil
 }
 
+// dictRuneCodes sets out[c] to the compact code of entry c of the dictionary
+// of a DICT Rune1 vector. It returns false when an entry has none.
+func dictRuneCodes(vec *vector.Vector, out *[256]uint32) bool {
+	var entries vector.Vector
+	vec.DictEntries(&entries)
+	for c, value := range vector.MustFixedColNoTypeCheck[types.Rune1](&entries) {
+		code := uint32(value[0] + 1)
+		if code >= compactCharDomain-1 {
+			return false
+		}
+		out[c] = code
+	}
+	return true
+}
+
+// previewDictRuneTuple is previewRuneTuple for two dictionary-coded Rune1
+// columns: each dictionary entry is coded once, and each row looks its two
+// codes up, so the columns are never expanded. compactGroupColumns has
+// excluded NULLs, so no row has the NULL code.
+func (lookup *compactGroupLookup) previewDictRuneTuple(vecs []*vector.Vector, start, count int) (groupInsertPreview, bool, error) {
+	var left, right [256]uint32
+	if !dictRuneCodes(vecs[0], &left) || !dictRuneCodes(vecs[1], &right) {
+		return groupInsertPreview{}, false, nil
+	}
+	for c := range left {
+		left[c] *= compactCharDomain
+	}
+	a := vecs[0].DictCodes()[start : start+count]
+	b := vecs[1].DictCodes()[start : start+count]
+	codes, values, ids := lookup.codes[:len(a)], lookup.values[:len(a)], lookup.ids
+	b = b[:len(a)]
+	missed := false
+	for i := range a {
+		code := left[a[i]] + right[b[i]]
+		codes[i] = code
+		id := ids[code]
+		values[i] = id
+		missed = missed || id == 0
+	}
+	lookup.eligible = true
+	if missed {
+		return groupInsertPreview{}, false, nil
+	}
+	return groupInsertPreview{values: values, inserted: lookup.inserted[:count], existingOnly: true}, true, nil
+}
+
 // compactColumnCodes sets codes (first column) or appends to them (second
 // column) the compact codes of the rows of vec from start. It returns false
 // when a row has no compact code.
 func compactColumnCodes(vec *vector.Vector, start int, codes []uint32, first bool) bool {
+	if vec.GetType().Oid == types.T_rune1 && vec.IsDict() {
+		var entry [256]uint32
+		if !dictRuneCodes(vec, &entry) {
+			return false
+		}
+		for i, c := range vec.DictCodes()[start : start+len(codes)] {
+			if first {
+				codes[i] = entry[c]
+			} else {
+				codes[i] = codes[i]*compactCharDomain + entry[c]
+			}
+		}
+		return true
+	}
 	if vec.GetType().Oid == types.T_rune1 {
 		// A Rune1 holds one slot: its code point, or RuneFill (-1) for the
 		// empty string. Adding one codes them as compactInlineCharCode
