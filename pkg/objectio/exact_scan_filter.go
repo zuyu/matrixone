@@ -240,6 +240,18 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, err
 		}
 		dm := exactDestinationMP(destinations[i], mp)
+		if stats.Applied && count > 0 && state.views[i].IsDict() {
+			// Keep a dictionary-coded column coded: gather the kept rows'
+			// codes and copy the dictionary. A consumer that needs plain
+			// values flattens the vector in place.
+			var gathered bool
+			if gathered, err = vector.GatherDict(destinations[i], &state.views[i], kept, dm); err != nil {
+				return stats, err
+			}
+			if gathered {
+				continue
+			}
+		}
 		switch {
 		case count == 0:
 		case kept == nil:
