@@ -278,8 +278,14 @@ func (exec *sumDecimal64FastExec) batchFillNarrowCounted(offset int, groups []ui
 	if !narrowDenseApplies(exec.state, vec.HasNull()) {
 		return false, nil
 	}
-	vals := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
 	var d narrowDense
+	if codes, entries, ok := dictDecimal64(vec, offset, len(groups)); ok {
+		if !d.fillDecimal64Dict(groups, codes, entries, counts) {
+			return false, nil
+		}
+		return true, exec.foldNarrow(&d)
+	}
+	vals := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
 	if !d.fillDecimal64(groups, vals, offset, -min(1, len(vals)-1), counts) {
 		return false, nil
 	}

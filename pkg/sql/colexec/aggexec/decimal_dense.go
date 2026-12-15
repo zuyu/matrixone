@@ -137,9 +137,15 @@ func (exec *sumAvgDecExec[A, S]) batchFillNarrowCounted(offset int, groups []uin
 	if !narrowDenseApplies(exec.state, vec.HasNull()) {
 		return false, nil
 	}
+	var d narrowDense
+	if codes, entries, ok := dictDecimal64(vec, offset, len(groups)); ok {
+		if !d.fillDecimal64Dict(groups, codes, entries, counts) {
+			return false, nil
+		}
+		return true, exec.foldNarrow(&d)
+	}
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
 	constMask := -min(1, len(vals)-1)
-	var d narrowDense
 	var fits bool
 	// Integer arguments keep their own executors' paths.
 	switch args := any(vals).(type) {
