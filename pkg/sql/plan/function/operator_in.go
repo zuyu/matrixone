@@ -293,7 +293,7 @@ type opOperatorIntegerIn[T constraints.Integer] struct {
 // use the bitmap when it fits, otherwise the set. On arm64 (Neoverse X925)
 // eight comparisons beat a Go map lookup clearly; at 16 a probe that misses
 // is already slower than the map.
-const maxLinearIntegerIn = 8
+const maxLinearIntegerIn = 0
 
 func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
 	return new(opOperatorIntegerIn[T])
