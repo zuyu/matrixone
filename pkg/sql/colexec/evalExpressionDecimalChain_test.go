@@ -426,3 +426,53 @@ func TestDecimalChainNarrowResultAccounted(t *testing.T) {
 		})
 	}
 }
+
+// TestDecimalChainNarrowDictLeaves: dictionary-coded leaves, as a scan of
+// TPC-H Q1's l_discount and l_tax hands them over, give the int64 path the
+// results their plain values give, and are never expanded.
+func TestDecimalChainNarrowDictLeaves(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	ex, err := newTestDecimalAggregateExecutor(proc, decimalChargeTestPlan(t, proc))
+	require.NoError(t, err)
+	t.Cleanup(ex.Free)
+	chain, ok := ex.(*decimalChainExecutor)
+	require.True(t, ok)
+	require.NotNil(t, chain.narrow)
+
+	const rows = 3*decimalChainRows + 7
+	typ := types.New(types.T_decimal64, 15, 2)
+	plain := batch.NewWithSize(3)
+	coded := batch.NewWithSize(3)
+	t.Cleanup(func() { plain.Clean(proc.Mp()); coded.Clean(proc.Mp()) })
+	for col := range 3 {
+		plain.Vecs[col] = vector.NewVec(typ, proc.Mp())
+		for row := 0; row < rows; row++ {
+			v := int64(row*7919%100000 + 90000) // l_extendedprice-like, many values
+			if col > 0 {
+				v = int64((row*(col+3))%11) * 1 // 0.00 to 0.10, as l_discount
+			}
+			require.NoError(t, vector.AppendFixed(plain.Vecs[col], types.Decimal64(v), false, proc.Mp()))
+		}
+		coded.Vecs[col] = vector.NewVec(typ, proc.Mp())
+		if col == 0 {
+			require.NoError(t, coded.Vecs[col].UnionBatch(plain.Vecs[col], 0, rows, nil, proc.Mp()))
+			continue
+		}
+		ok, err := vector.EncodeDict(coded.Vecs[col], plain.Vecs[col], proc.Mp())
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	plain.SetRowCount(rows)
+	coded.SetRowCount(rows)
+
+	want, ok, err := chain.EvalNarrow(proc, []*batch.Batch{plain})
+	require.NoError(t, err)
+	require.True(t, ok)
+	want = append([]int64(nil), want...)
+	got, ok, err := chain.EvalNarrow(proc, []*batch.Batch{coded})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, want, got)
+	require.True(t, coded.Vecs[1].IsDict() && coded.Vecs[2].IsDict(), "the leaves stay coded")
+}

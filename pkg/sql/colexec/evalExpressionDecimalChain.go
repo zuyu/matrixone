@@ -265,8 +265,9 @@ func (e *decimalChainExecutor) prepareNarrow() {
 			return
 		}
 		switch input.typ.Oid {
-		case types.T_decimal64:
-		case types.T_decimal128, types.T_decimal256:
+		case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+			// A Decimal64 leaf uses the buffer only when it is
+			// dictionary-coded (narrowOperand).
 			input.narrowBuf = make([]int64, decimalChainRows)
 		default:
 			e.narrowConst = nil
@@ -296,6 +297,18 @@ func (e *decimalChainExecutor) narrowOperand(ref, start, count int) ([]int64, in
 	}
 	switch v.typ.Oid {
 	case types.T_decimal64:
+		if v.value.IsDict() {
+			// Expand this chunk's codes only, into the leaf's buffer: the
+			// column stays coded, as the scan delivered it.
+			buf := v.narrowBuf[:count]
+			var entries vector.Vector
+			v.value.DictEntries(&entries)
+			dict := vector.MustFixedColNoTypeCheck[int64](&entries)
+			for i, code := range v.value.DictCodes()[start : start+count] {
+				buf[i] = dict[code]
+			}
+			return buf, -1, true
+		}
 		// A Decimal64 is its int64 coefficient.
 		return vector.MustFixedColNoTypeCheck[int64](v.value)[start : start+count], -1, true
 	case types.T_decimal128:
