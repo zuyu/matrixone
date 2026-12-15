@@ -54,12 +54,13 @@ func ConstructBlockPKFilter(
 	// below. Fake PK columns are not physically sorted even when the block carries
 	// the sorted flag, so they remain on the legacy owned-vector path.
 	if !isFakePK && bf == nil {
-		readFilter.CachedSearch = buildCachedPKSearch(basePKFilter)
+		readFilter.CachedSearch = buildCachedPKSearch(basePKFilter, true)
 	}
 	if !isFakePK && readFilter.ExactMembership {
 		var pkSearch *objectio.ReadFilterSearch
 		if basePKFilter.Valid {
-			pkSearch = buildCachedPKSearch(basePKFilter)
+			// Membership keeps fixed-width keys on its owned path.
+			pkSearch = buildCachedPKSearch(basePKFilter, false)
 		}
 		if !basePKFilter.Valid || pkSearch != nil {
 			if member, ok := bf.(docfilter.MembershipFilter); ok {
@@ -251,7 +252,38 @@ func ConstructBlockPKFilter(
 	return readFilter, nil
 }
 
-func buildCachedPKSearch(base BasePKFilter) *objectio.ReadFilterSearch {
+// fixedKernelSearch is the cached search of an EQ/IN predicate on a
+// fixed-width key: the legacy search kernels, run on the pinned cache column
+// instead of a copy of it. A point or IN lookup then copies no key column of
+// a block it does not hit. It returns nil when the legacy path has no kernel
+// for the type, or the type is one NewReadFilterKernelSearch refuses.
+//
+// The descriptor outlives the filter's cleanup, which frees an IN list's
+// vector, and the IN kernels read their keys from that vector. They are
+// therefore built on a private Go-heap copy of it. A constant list, or one
+// with NULLs, keeps the legacy path.
+func fixedKernelSearch(filter BasePKFilter) *objectio.ReadFilterSearch {
+	if filter.Op == function.IN {
+		vec := filter.Vec
+		if vec == nil || vec.IsConst() || vec.HasNull() {
+			return nil
+		}
+		keys := vector.NewVecWithData(*vec.GetType(), vec.Length(), bytes.Clone(vec.UnsafeGetRawData()), nil, nil)
+		keys.SetSorted(vec.GetSorted())
+		filter.Vec = keys
+	}
+	filter.LB = bytes.Clone(filter.LB)
+	sorted, unsorted, err := buildBlockPKSearchFuncs(filter)
+	if err != nil {
+		return nil
+	}
+	return objectio.NewReadFilterKernelSearch(filter.Oid, sorted, unsorted)
+}
+
+// buildCachedPKSearch describes base for a search of the cached key column,
+// or returns nil for the legacy search on a copy. fixedKeys admits EQ/IN on
+// fixed-width keys (fixedKernelSearch).
+func buildCachedPKSearch(base BasePKFilter, fixedKeys bool) *objectio.ReadFilterSearch {
 	disjuncts := base.Disjuncts
 	if len(disjuncts) == 0 {
 		disjuncts = []BasePKFilter{base}
@@ -269,7 +301,15 @@ func buildCachedPKSearch(base BasePKFilter) *objectio.ReadFilterSearch {
 			case types.T_char, types.T_varchar, types.T_binary,
 				types.T_varbinary, types.T_json:
 			default:
-				return nil
+				if !fixedKeys {
+					return nil
+				}
+				search = fixedKernelSearch(*filter)
+				if search == nil {
+					return nil
+				}
+				searches = append(searches, search)
+				continue
 			}
 			search = objectio.NewReadFilterSearch(filter.Oid, [][]byte{filter.LB})
 		case function.IN:
@@ -278,7 +318,15 @@ func buildCachedPKSearch(base BasePKFilter) *objectio.ReadFilterSearch {
 				types.T_varbinary, types.T_json, types.T_blob, types.T_text,
 				types.T_array_float32, types.T_array_float64, types.T_datalink:
 			default:
-				return nil
+				if !fixedKeys {
+					return nil
+				}
+				search = fixedKernelSearch(*filter)
+				if search == nil {
+					return nil
+				}
+				searches = append(searches, search)
+				continue
 			}
 			search = objectio.NewReadFilterSearch(
 				filter.Oid,

@@ -704,6 +704,20 @@ func (s *ReadFilterSearch) search(source *vector.Vector, sorted bool, out *bitma
 }
 
 func (t *readFilterSearchTerm) search(source *vector.Vector, sorted bool, out *bitmap.Bitmap) {
+	if t.kind == readFilterSearchKernel {
+		if source.IsConst() {
+			// A stored key column is never constant. Fail open, as for a
+			// malformed column above, rather than risk a false negative.
+			out.AddRange(0, uint64(source.Length()))
+			return
+		}
+		if sorted {
+			t.kernel.sorted(source, out)
+		} else {
+			t.kernel.unsorted(source, out)
+		}
+		return
+	}
 	if source.IsConst() {
 		if t.matches(source.GetBytesAt(0), sorted) {
 			out.AddRange(0, uint64(source.Length()))

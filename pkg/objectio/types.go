@@ -64,6 +64,9 @@ const (
 	readFilterSearchGreater
 	readFilterSearchBetween
 	readFilterSearchPrefixBetween
+	// readFilterSearchKernel runs a fixed-width key search kernel
+	// (NewReadFilterKernelSearch).
+	readFilterSearchKernel
 )
 
 type readFilterSearchTerm struct {
@@ -76,6 +79,31 @@ type readFilterSearchTerm struct {
 	// Optional secondary order/membership index; ordinary EQ terms keep the
 	// same size and allocation count.
 	exactTail *readFilterExactTail
+	// kernel holds the search functions of a readFilterSearchKernel term.
+	kernel *readFilterKernel
+}
+
+// readFilterKernel is a fixed-width key search: sorted for a block sorted by
+// the key, unsorted for any other block.
+type readFilterKernel struct {
+	sorted, unsorted vector.SearchFunc
+}
+
+// NewReadFilterKernelSearch runs EQ/IN search kernels for a fixed-width key
+// type on the cached column, as the legacy path runs them on a copy of it.
+// The kernels must only read the vector during the call, never keep it or
+// anything sliced from it, and set in out exactly the matching rows; the
+// typed searches of the vector package (OrderedBinarySearchOffsetByValFactory
+// and its kin) do. Floating-point and varlen types are refused: the first
+// have no total order, the second have their own exact search.
+func NewReadFilterKernelSearch(oid types.T, sorted, unsorted vector.SearchFunc) *ReadFilterSearch {
+	if sorted == nil || unsorted == nil || oid.IsFloat() || !oid.IsFixedLen() {
+		return nil
+	}
+	return &ReadFilterSearch{oid: oid, terms: []readFilterSearchTerm{{
+		kind:   readFilterSearchKernel,
+		kernel: &readFilterKernel{sorted: sorted, unsorted: unsorted},
+	}}}
 }
 
 type readFilterExactTail struct {
