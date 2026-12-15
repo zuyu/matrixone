@@ -917,6 +917,9 @@ func estimateNonEqualitySelectivity(expr *plan.Expr, funcName string, builder *Q
 	// and only 1 colRef is allowd in the filter. otherwise, no good method to calculate
 	colRef := extractColRefInFilter(expr)
 	if colRef == nil {
+		if selectivity, ok := estimateColumnComparisonSelectivity(expr, funcName, builder); ok {
+			return selectivity
+		}
 		return 0.1
 	}
 	w := builder.getStatsInfoByCol(colRef)
