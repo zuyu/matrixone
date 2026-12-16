@@ -131,12 +131,37 @@ func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV fl
 // NewSizedLocalDomain is NewLocalDomain with a filter sized for filterKeys
 // keys rather than for the estimated rows.
 func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
+	if filterKeys < rows {
+		return nil, 0
+	}
+	return newLocalDomain(typ, rows, filterKeys, sources, probes, maxProbeNDV)
+}
+
+// NewCappedLocalDomain is NewLocalDomain for an estimate that may be high: its
+// filter is halved until the domain's peak fits room bytes, but never below
+// one bit per estimated row, which could only help an estimate more than ten
+// times too high. A filter holding fewer keys than its build adds passes more
+// absent keys; Complete then disables it if they pass too many.
+func NewCappedLocalDomain(typ types.T, rows int64, room uint64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
+	for keys := rows; keys > 0; keys /= 2 {
+		bytes, ok := bloomfilter.BlockedFilterBytes(keys)
+		if !ok || bytes*8 < uint64(rows) {
+			return nil, 0
+		}
+		if domain, peak := newLocalDomain(typ, rows, keys, sources, probes, maxProbeNDV); domain != nil && peak <= room {
+			return domain, peak
+		}
+	}
+	return nil, 0
+}
+
+func newLocalDomain(typ types.T, rows, filterKeys int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
 	switch typ {
 	case types.T_int16, types.T_int32, types.T_int64, types.T_uint16, types.T_uint32, types.T_uint64:
 	default:
 		return nil, 0
 	}
-	if rows <= 0 || filterKeys < rows || filterKeys >= 1_000_000_001 || sources <= 0 || probes <= 0 || sources > 1<<16 || probes > 1<<16 ||
+	if rows <= 0 || filterKeys <= 0 || filterKeys >= 1_000_000_001 || sources <= 0 || probes <= 0 || sources > 1<<16 || probes > 1<<16 ||
 		maxProbeNDV <= 1 || math.IsNaN(maxProbeNDV) || math.IsInf(maxProbeNDV, 0) {
 		return nil, 0
 	}

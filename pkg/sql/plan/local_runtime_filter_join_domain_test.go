@@ -80,6 +80,8 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 		right    bool
 		change   func(*planpb.Query)
 		admitted bool
+		// speculative: planned only as JoinBuildDomainSpeculative.
+		speculative bool
 	}{
 		{name: "inner", joinType: planpb.Node_INNER, admitted: true},
 		{name: "semi", joinType: planpb.Node_SEMI, admitted: true},
@@ -165,11 +167,23 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 		{name: "build keys at ten percent of the probe NDV", joinType: planpb.Node_ANTI, right: true, admitted: true, change: func(q *planpb.Query) {
 			q.Nodes[2].Stats.HashmapStats.HashmapSize = 10000
 		}},
-		{name: "build keys reach half of the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
-			q.Nodes[2].Stats.HashmapStats.HashmapSize = 50000
+		{name: "build keys reach half of the probe NDV", joinType: planpb.Node_INNER, admitted: true, speculative: true,
+			change: func(q *planpb.Query) {
+				q.Nodes[2].Stats.HashmapStats.HashmapSize = 50000
+			}},
+		{name: "build past a third of the probe rows", joinType: planpb.Node_INNER, admitted: true, speculative: true,
+			change: func(q *planpb.Query) {
+				q.Nodes[0].Stats.Outcnt = 3000
+			}},
+		{name: "build estimated to cover the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			q.Nodes[2].Stats.HashmapStats.HashmapSize = 100000
+			q.Nodes[0].Stats.Outcnt = 1000000
 		}},
-		{name: "build larger than the probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
-			q.Nodes[0].Stats.Outcnt = 3000
+		{name: "build estimated to cover the probe rows", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			q.Nodes[0].Stats.Outcnt = 1000
+		}},
+		{name: "build estimate from its input rows", joinType: planpb.Node_INNER, admitted: true, change: func(q *planpb.Query) {
+			q.Nodes[2].Stats.HashmapStats = nil
 		}},
 		{name: "shared probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			q.Nodes[2].Children[1] = 0
@@ -198,6 +212,7 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 			require.Equal(t, int32(0), target.ScanNodeId, "only the join's own probe scan")
 			require.Equal(t, "key", target.ColumnName)
 			require.Equal(t, float64(100000), target.ProbeNdv)
+			require.Equal(t, tc.speculative, JoinBuildDomainSpeculative(q, domains[0]))
 		})
 	}
 }

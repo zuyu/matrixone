@@ -54,6 +54,43 @@ func joinBuildLocalDomains(q *planpb.Query, root int32, ndv func(*planpb.Node, s
 // dearer than the Bloom-filter test that rejects it.
 const JoinBuildDomainMaxPass = .5
 
+// JoinBuildDomainRows is the planner's estimate of a join's build keys: its
+// hash table size, or else its build input's rows.
+func JoinBuildDomainRows(q *planpb.Query, join *planpb.Node) float64 {
+	rows := join.Stats.HashmapStats.GetHashmapSize()
+	if build := q.Nodes[join.Children[1]]; rows <= 0 && build.Stats != nil {
+		rows = build.Stats.Outcnt
+	}
+	return rows
+}
+
+// joinBuildDomainExpected reports whether the estimates predict a join-build
+// domain to pay for its build: few build keys against the probe's rows, and
+// under JoinBuildDomainMaxPass of its keys, which the domain rechecks against
+// the keys it observes.
+func joinBuildDomainExpected(rows, probeRows, probeNDV float64) bool {
+	return rows <= probeRows*.3 && rows/probeNDV < JoinBuildDomainMaxPass
+}
+
+// JoinBuildDomainSpeculative reports whether a planned join-build domain fails
+// the expected-profit bounds on its estimates alone. A build estimate can rest
+// on a default selectivity (LIKE '%green%' is taken to keep a fifth of TPC-H
+// Q9's parts where it keeps 5.4%, and its join's 32.6M build keys are
+// estimated at 120M), and the domain observes its keys before any probe uses
+// it. Compilation admits a speculative domain last, with what memory the
+// others leave, and its filter disables itself if the keys prove too many.
+func JoinBuildDomainSpeculative(q *planpb.Query, d *planpb.LocalRuntimeFilterDomain) bool {
+	join := q.Nodes[d.SourceScanNodeId]
+	if join.NodeType != planpb.Node_JOIN || len(d.Targets) != 1 {
+		return false
+	}
+	probe := q.Nodes[d.Targets[0].ScanNodeId]
+	if probe.Stats == nil {
+		return true
+	}
+	return !joinBuildDomainExpected(JoinBuildDomainRows(q, join), probe.Stats.Outcnt, d.Targets[0].ProbeNdv)
+}
+
 func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, string) float64) *planpb.LocalRuntimeFilterDomain {
 	n := q.Nodes[id]
 	if n.NodeType != planpb.Node_JOIN || len(n.Children) != 2 || n.Stats == nil {
@@ -110,18 +147,16 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	name := probe.TableDef.Cols[scanCol.ColPos].Name
 
 	// The planner's build-key estimate sizes the filter before the build runs.
-	rows := n.Stats.HashmapStats.HashmapSize
-	if build := q.Nodes[n.Children[1]]; rows <= 0 && build.Stats != nil {
-		rows = build.Stats.Outcnt
-	}
-	if !(rows > 0 && rows < 1_000_000_001) || rows > probe.Stats.Outcnt*.3 {
+	// A build estimated to cover the probe can never pay; one that fails only
+	// the expected-profit bounds is speculative (JoinBuildDomainSpeculative).
+	rows := JoinBuildDomainRows(q, n)
+	if !(rows > 0 && rows < 1_000_000_001) || rows >= probe.Stats.Outcnt {
 		return nil
 	}
 	probeNDV := float64(0)
 	if ndv != nil {
 		probeNDV = ndv(probe, name)
-		// The domain rechecks the observed key count against the same bound.
-		if !ValidLocalDomainNDV(probeNDV) || rows/probeNDV >= JoinBuildDomainMaxPass {
+		if !ValidLocalDomainNDV(probeNDV) || rows >= probeNDV {
 			return nil
 		}
 	}

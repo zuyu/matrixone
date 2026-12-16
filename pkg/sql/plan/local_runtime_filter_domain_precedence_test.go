@@ -101,6 +101,9 @@ func TestLocalDomainRevalidationKeepsThePlannerChoice(t *testing.T) {
 		// 3 build keys / 3 = 1 is above JoinBuildDomainMaxPass, so the
 		// planner keeps the scan domain on both targets.
 		{"planner rejects the build", 3, []int32{1}, 2},
+		// 3 / 5 fails JoinBuildDomainMaxPass but not the NDV itself: the
+		// build is speculative and never displaces the scan domain.
+		{"speculative build keeps the scan domain", 5, []int32{1}, 2},
 		// 3 / 1000 passes, and the build's 3 keys beat the scan's 4. Scan 0
 		// stays in the scan domain too, as the fallback should compilation
 		// find no room for two filters.

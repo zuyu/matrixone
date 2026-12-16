@@ -539,3 +539,70 @@ func TestSizedLocalDomain(t *testing.T) {
 	d, _ := NewSizedLocalDomain(types.T_int64, 1_000, 999, 1, 1, 1e9)
 	require.Nil(t, d)
 }
+
+// A speculative join-build domain sizes its filter for the memory the other
+// domains leave. TPC-H Q9 at SF100 estimates 120M build keys for 32.6M real
+// ones; beside a 10 MiB domain its filter is 32 MiB, about 8 bits a real key.
+func TestCappedLocalDomain(t *testing.T) {
+	room := LocalDomainQueryCap - 10<<20
+	q9, peak := NewCappedLocalDomain(types.T_int64, 120_007_580, room, 10, 10, 150e6)
+	require.NotNil(t, q9)
+	t.Cleanup(q9.Close)
+	require.LessOrEqual(t, peak, room)
+	bytes, ok := bloomfilter.BlockedFilterBytes(q9.filterKeys)
+	require.True(t, ok)
+	require.EqualValues(t, 32<<20, bytes)
+	require.EqualValues(t, 120_007_580, q9.Snapshot().EstimatedRows)
+
+	whole, _ := NewCappedLocalDomain(types.T_int64, 1_000, LocalDomainQueryCap, 1, 1, 1e9)
+	require.NotNil(t, whole)
+	t.Cleanup(whole.Close)
+	require.EqualValues(t, 1_000, whole.filterKeys, "an estimate that fits is not capped")
+
+	under, _ := NewCappedLocalDomain(types.T_int64, 100_000_000, 8<<20, 1, 1, 1e9)
+	require.Nil(t, under, "8 MiB holds under one bit per estimated row")
+}
+
+// A capped filter holds the keys of an estimate four times high and filters;
+// one whose estimate was right passes too many absent keys and gives up.
+func TestCappedLocalDomainSeal(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	_, room := NewLocalDomain(types.T_int64, 10_000, 1, 1, 1e9)
+	build := func(keys int, ndv float64) *LocalDomain {
+		d, _ := NewCappedLocalDomain(types.T_int64, 40_000, room, 1, 1, ndv)
+		require.NotNil(t, d)
+		t.Cleanup(d.Close)
+		require.EqualValues(t, 10_000, d.filterKeys)
+		d.SetMaxPass(.5)
+		source, err := d.Begin(proc, 0, 1)
+		require.NoError(t, err)
+		for start := 0; start < keys; start += LocalDomainBatchRows {
+			n := min(LocalDomainBatchRows, keys-start)
+			values := make([]int64, n)
+			for i := range values {
+				values[i] = int64(start+i) * 7
+			}
+			vec := testutil.MakeInt64Vector(values, nil, proc.Mp())
+			require.NoError(t, source.AddVector(proc.Ctx, vec, n))
+			vec.Free(proc.Mp())
+		}
+		source.Complete(false)
+		return d
+	}
+
+	low := build(10_000, 1e6)
+	bloom, empty, err := low.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.NotNil(t, bloom)
+	require.False(t, empty)
+	require.Less(t, bloom.FalsePositiveRate(), .05)
+	require.True(t, low.ProbeEligible(1e6))
+
+	// 40,000 keys are just under half of the probe's 80,001: the keys alone
+	// pass, but not with the absent keys a 10,000-key filter also passes.
+	right := build(40_000, 80_001)
+	bloom, _, err = right.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.Nil(t, bloom)
+	require.Equal(t, LocalDomainUnprofitable, right.Snapshot().PassReason)
+}

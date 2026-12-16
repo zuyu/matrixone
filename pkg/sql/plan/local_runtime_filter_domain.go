@@ -377,6 +377,11 @@ func selectLocalRuntimeFilterDomains(q *planpb.Query, domains, builds []*planpb.
 	for _, d := range builds {
 		column := scanColumn{d.Targets[0].ScanNodeId, d.Targets[0].ColumnName}
 		if filter, ok := scanFiltered[column]; ok {
+			// A speculative build domain never displaces a scan domain the
+			// estimates support.
+			if JoinBuildDomainSpeculative(q, d) {
+				continue
+			}
 			// Both estimates are the row counts entering the candidates: the
 			// source scan's output and the join's build input.
 			build := q.Nodes[q.Nodes[d.SourceScanNodeId].Children[1]]

@@ -138,8 +138,14 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		return fitLocalDomains(runtimefilter.LocalDomainQueryCap-reserved+freed, admissions...)
 	}
 	admitted := make([][]localDomainAdmission, len(domains))
+	// Speculative join-build domains go last, so that none takes memory a
+	// domain the estimates support needs.
+	speculative := make([]bool, len(domains))
 	for i, descriptor := range domains {
-		if deferred[descriptor] {
+		speculative[i] = !deferred[descriptor] && plan2.JoinBuildDomainSpeculative(q, descriptor)
+	}
+	for i, descriptor := range domains {
+		if deferred[descriptor] || speculative[i] {
 			continue
 		}
 		if a, ok := fit(0, prepare(descriptor)); ok {
@@ -209,6 +215,20 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 				admitted[i] = append(admitted[i], a[0])
 			}
 		}
+	}
+	for i, descriptor := range domains {
+		if !speculative[i] {
+			continue
+		}
+		a := prepareSpeculativeLocalDomain(q, descriptor, scans, builds, runtimefilter.LocalDomainQueryCap-reserved)
+		if a.domain == nil {
+			continue
+		}
+		// It also reserves at run time after the others (LocalDomainAdmission).
+		a.preferred = true
+		reserved += a.peak
+		admitted[i] = []localDomainAdmission{a}
+		preferred = true
 	}
 	var baseline, preferredDomains []*runtimefilter.LocalDomain
 	for _, admissions := range admitted {
@@ -328,28 +348,9 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		if maxSources == 0 {
 			return localDomainAdmission{}
 		}
-		rows := node.Stats.HashmapStats.HashmapSize
-		if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
-			rows = build.Stats.Outcnt
-		}
+		rows := plan2.JoinBuildDomainRows(q, node)
 		admit := func(domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
-			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
-			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
-				for i, source := range sources {
-					// A single build identifies its runtime copies by parallelism;
-					// several builds are each one source, in compiled order.
-					id, count := 0, 0
-					if len(sources) > 1 {
-						id, count = i, len(sources)
-					}
-					source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
-					// The domain reads the key of every input batch of the build.
-					if source.build.MembershipGroup != nil {
-						source.build.MembershipGroup.PassBatches()
-					}
-				}
-				bindLocalDomainProbes(descriptor, scans, domain)
-			}}
+			return joinBuildDomainAdmission(descriptor, scans, sources, domain, peak)
 		}
 		// A domain the estimate cannot size cannot be sized for more keys.
 		domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
@@ -384,6 +385,50 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		})
 		bindLocalDomainProbes(descriptor, scans, domain)
 	}}
+}
+
+// joinBuildDomainAdmission binds domain to the join's hash builds as its
+// sources and to the descriptor's targets.
+func joinBuildDomainAdmission(descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan,
+	sources []localDomainBuild, domain *runtimefilter.LocalDomain, peak uint64) localDomainAdmission {
+	domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
+	return localDomainAdmission{domain: domain, peak: peak, bind: func() {
+		for i, source := range sources {
+			// A single build identifies its runtime copies by parallelism;
+			// several builds are each one source, in compiled order.
+			id, count := 0, 0
+			if len(sources) > 1 {
+				id, count = i, len(sources)
+			}
+			source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
+			// The domain reads the key of every input batch of the build.
+			if source.build.MembershipGroup != nil {
+				source.build.MembershipGroup.PassBatches()
+			}
+		}
+		bindLocalDomainProbes(descriptor, scans, domain)
+	}}
+}
+
+// prepareSpeculativeLocalDomain prepares a speculative join-build domain
+// (plan2.JoinBuildDomainSpeculative) with its filter capped to room bytes.
+func prepareSpeculativeLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan,
+	builds map[int32][]localDomainBuild, room uint64) localDomainAdmission {
+	probes, maxProbeNDV, ok := localDomainTargets(q, descriptor, scans)
+	if !ok {
+		return localDomainAdmission{}
+	}
+	sources := builds[descriptor.SourceScanNodeId]
+	maxSources := joinBuildDomainSources(sources, descriptor.KeyType)
+	if maxSources == 0 {
+		return localDomainAdmission{}
+	}
+	rows := plan2.JoinBuildDomainRows(q, q.Nodes[descriptor.SourceScanNodeId])
+	domain, peak := runtimefilter.NewCappedLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), room, maxSources, probes, maxProbeNDV)
+	if domain == nil {
+		return localDomainAdmission{}
+	}
+	return joinBuildDomainAdmission(descriptor, scans, sources, domain, peak)
 }
 
 // localDomainTargets checks that every target is one compiled scan with the
