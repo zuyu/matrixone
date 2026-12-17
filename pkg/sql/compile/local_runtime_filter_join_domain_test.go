@@ -124,8 +124,11 @@ func TestDupHashBuildKeepsLocalDomainBinding(t *testing.T) {
 func TestJoinBuildDomainKeys(t *testing.T) {
 	for _, tc := range []struct{ estimate, ndv, want float64 }{
 		{210_000, 15_000_000, 1_680_000},    // TPC-H Q22: 1.9M actual keys still get ~10 bits each
-		{5_000_000, 150_000_000, 5_000_000}, // past 4 MiB: the estimate's own size
-		{500_000, 150_000_000, 3_355_443},   // 8x would pass 4 MiB of filter
+		{5_000_000, 15_000_000, 5_000_000},  // past 4 MiB: the estimate's own size
+		{5_000_000, 150_000_000, 9_375_000}, // a large probe: up to one key per 16 probe keys
+		{500_000, 15_000_000, 3_355_443},    // 8x would pass 4 MiB of filter
+		{500_000, 150_000_000, 4_000_000},   // a large probe takes the full 8x
+		{2_185_808, 150_000_000, 9_375_000}, // TPC-H Q21's anti join: 7.3M actual keys, one per 16 probe keys
 		{2_970_000, 20_000_000, 3_355_443},  // TPC-H Q16: still the 4 MiB its estimate needs
 		{1_000, 10_000, 5_000},              // capped by the accepted build
 		{1_000, 1_000, 1_000},               // never below the estimate

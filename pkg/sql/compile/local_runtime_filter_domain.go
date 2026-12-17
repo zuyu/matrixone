@@ -557,11 +557,23 @@ const joinBuildDomainHeadroom = 8
 // estimate keeps that size.
 const joinBuildDomainHeadroomKeys = (4 << 20) * 8 / 10
 
+// joinBuildDomainProbeShare lifts the 4 MiB bound for a large probe: the
+// headroom may reach one key per joinBuildDomainProbeShare distinct probe
+// keys. A probe with that many distinct keys sends every false positive of
+// an overfull filter on to the join, and a larger filter costs it far less
+// than those rows: TPC-H Q21's anti join builds 7.3M keys against an
+// estimate of 2.2M, and its 4 MiB filter passed 39M absent lineitem rows of
+// about 150M distinct keys. Q16's probe, 20M distinct keys, keeps the
+// 4 MiB bound.
+const joinBuildDomainProbeShare = 16
+
 // joinBuildDomainKeys returns the keys to size a join-build domain's filter
 // for: headroom over the estimated build rows, but no more than the domain
 // accepts, since it disables itself once its keys reach JoinBuildDomainMaxPass
-// of the probe NDV, nor past joinBuildDomainHeadroomKeys.
+// of the probe NDV, nor past joinBuildDomainHeadroomKeys or, for a larger
+// probe, one key per joinBuildDomainProbeShare of its distinct keys.
 func joinBuildDomainKeys(estimate, maxProbeNDV float64) float64 {
+	bound := max(joinBuildDomainHeadroomKeys, maxProbeNDV/joinBuildDomainProbeShare)
 	return max(estimate, min(estimate*joinBuildDomainHeadroom,
-		plan2.JoinBuildDomainMaxPass*maxProbeNDV, joinBuildDomainHeadroomKeys))
+		plan2.JoinBuildDomainMaxPass*maxProbeNDV, bound))
 }
