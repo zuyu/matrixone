@@ -1000,11 +1000,6 @@ func estimateNonEqualitySelectivity(expr *plan.Expr, funcName string, builder *Q
 	}
 	s := w.GetStats()
 	if colRef != nil && len(literals) > 0 {
-		if colFnName == "" {
-			if sel, ok := builder.estimateStringRangeSelectivity([]*plan.Expr{expr}, colRef); ok {
-				return sel
-			}
-		}
 		typeID, hasType := s.DataTypeMap[colRef.Name]
 		minVal, hasMin := s.MinValMap[colRef.Name]
 		maxVal, hasMax := s.MaxValMap[colRef.Name]
@@ -1069,7 +1064,7 @@ func estimateExprSelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.Stats
 		case "not":
 			ret = clampSelectivity(1-estimateExprSelectivity(exprImpl.F.Args[0], builder, s), 1)
 		case "like":
-			ret = builder.estimateLikeSelectivity(expr)
+			ret = 0.2
 		case "prefix_eq":
 			if containsDynamicParam(expr) {
 				if s != nil {
@@ -1232,11 +1227,6 @@ func estimateConjunctiveRangeSelectivity(
 	w := builder.getStatsInfoByCol(col)
 	if w == nil || w.GetStats() == nil {
 		return 0, false
-	}
-	if colFnName == "" {
-		if sel, ok := builder.estimateStringRangeSelectivity(exprs, col); ok {
-			return sel, true
-		}
 	}
 	stats := w.GetStats()
 	typeID, hasType := stats.DataTypeMap[col.Name]
