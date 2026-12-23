@@ -1136,6 +1136,9 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				// Rule 4.6 %foobarzoo%, now it is contains
 				substr := functionUtil.RemoveEscapeChar(pat[1:n-1], DefaultEscapeChar)
 				ascii, asciiOK := asciiSegments([][]byte{substr}, fold)
+				if mode := likeSweepMode; asciiOK && mode != 0 && asciiSegmentsShort(ascii) {
+					return true, likeASCIISegmentRows(ctx, p1, rs, length, ascii, mode, specialFnForV, substr, nil)
+				}
 				for i := uint64(0); i < uint64(length); i++ {
 					if likeBatchCanceled(ctx, i) {
 						return true, ctx.Err()
@@ -1199,6 +1202,9 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			}
 
 			ascii, asciiOK := asciiSegments(subpats, fold)
+			if mode := likeSweepMode; asciiOK && mode != 0 && asciiSegmentsShort(ascii) {
+				return true, likeASCIISegmentRows(ctx, p1, rs, length, ascii, mode, specialFnForV, nil, subpats)
+			}
 		outer:
 			for i := uint64(0); i < uint64(length); i++ {
 				if likeBatchCanceled(ctx, i) {

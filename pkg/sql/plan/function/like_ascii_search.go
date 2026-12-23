@@ -51,6 +51,10 @@ type asciiSegment struct {
 	last   uint64 // needle[len-1] in every byte
 	// firstMask and lastMask hold mask[0] and mask[len-1] in every byte.
 	firstMask, lastMask uint64
+	// mid and midMask are the same for needle[midAt], the middle byte, which
+	// the one-pass searches test as well (design prototype).
+	mid, midMask uint64
+	midAt        int
 }
 
 // newASCIISegment returns the searcher for a folded segment, or false when the
@@ -70,6 +74,8 @@ func newASCIISegment(segment []byte, caseless bool) (asciiSegment, bool) {
 	if n := len(segment); n > 0 {
 		s.first, s.last = asciiSearchOnes*uint64(s.needle[0]), asciiSearchOnes*uint64(s.needle[n-1])
 		s.firstMask, s.lastMask = asciiSearchOnes*uint64(s.mask[0]), asciiSearchOnes*uint64(s.mask[n-1])
+		s.midAt = n / 2
+		s.mid, s.midMask = asciiSearchOnes*uint64(s.needle[s.midAt]), asciiSearchOnes*uint64(s.mask[s.midAt])
 	}
 	return s, true
 }

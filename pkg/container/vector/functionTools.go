@@ -920,6 +920,14 @@ func (fr *FunctionResult[T]) AppendByteJsonEncoded(enc bytejson.ByteJsonDataEnco
 	return SetConstByteJsonEncoded(fr.vec, enc, fr.vec.Length(), fr.mp)
 }
 
+// MustValueSlots returns the storage of the next n rows of a fixed-width
+// result and counts them as appended. The caller writes every slot.
+func (fr *FunctionResult[T]) MustValueSlots(n int) []T {
+	s := fr.cols[fr.length : fr.length+uint64(n)]
+	fr.length += uint64(n)
+	return s
+}
+
 func (fr *FunctionResult[T]) AppendMustValue(val T) {
 	fr.cols[fr.length] = val
 	fr.length++
