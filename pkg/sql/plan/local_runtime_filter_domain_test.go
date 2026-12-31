@@ -116,6 +116,80 @@ func TestLocalRuntimeFilterDomainCompositeLineage(t *testing.T) {
 				require.Equal(t, tc.targets, targets)
 			}
 			require.True(t, proto.Equal(before, q), "analysis does not change joins, estimates, placement or existing wait specs")
+			if len(tc.targets) == 0 {
+				q.LocalRuntimeFilterDomains = LocalRuntimeFilterDomains(localDomainTestQuery(), func(*planpb.Node, string) float64 { return 1000 })
+				require.Empty(t, ValidLocalRuntimeFilterDomains(DeepCopyQuery(q)))
+			}
+		})
+	}
+}
+
+func TestLocalRuntimeFilterDomainAggregateProjection(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	narrow := types.New(types.T_decimal64, 1, 0)
+	cast, err := makePlan2CastExpr(context.Background(), GetColExpr(typ, 0, 0), makePlan2Type(&narrow))
+	require.NoError(t, err)
+	random, err := BindFuncExprImplByPlanExpr(context.Background(), "rand", nil)
+	require.NoError(t, err)
+	ndv := func(*planpb.Node, string) float64 { return 1000 }
+	plain := LocalRuntimeFilterDomains(localDomainTestQuery(), ndv)
+	require.Len(t, plain, 1)
+	require.Len(t, plain[0].Targets, 2)
+
+	agg := planpb.Node{NodeType: planpb.Node_AGG}
+	project := planpb.Node{NodeType: planpb.Node_PROJECT}
+	join := planpb.Node{NodeType: planpb.Node_JOIN}
+	sortLimit := planpb.Node{NodeType: planpb.Node_SORT, Limit: makePlan2Int64ConstExprWithType(1)}
+	aggLimit, aggOffset := agg, agg
+	aggLimit.Limit = makePlan2Int64ConstExprWithType(1)
+	aggOffset.Offset = makePlan2Int64ConstExprWithType(1)
+	for _, tc := range []struct {
+		name    string
+		nodes   []planpb.Node // from the original join up to the new root
+		allowed bool
+	}{
+		{"aggregate", []planpb.Node{agg, project}, true},
+		{"sort with limit", []planpb.Node{agg, sortLimit, project}, true},
+		{"filter", []planpb.Node{agg, {NodeType: planpb.Node_FILTER}, project}, true},
+		{"stacked projects", []planpb.Node{agg, project, project}, true},
+		{"partial aggregate below join", []planpb.Node{agg, project, join}, true},
+		{"project below aggregate", []planpb.Node{project, agg}, false},
+		{"no aggregate", []planpb.Node{project}, false},
+		{"join interrupts chain", []planpb.Node{agg, join, project}, false},
+		{"aggregate limit", []planpb.Node{aggLimit, project}, false},
+		{"aggregate offset", []planpb.Node{aggOffset, project}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := localDomainTestQuery()
+			for _, node := range tc.nodes {
+				node.Children = []int32{q.Steps[0]}
+				node.ProjectList = []*planpb.Expr{GetColExpr(typ, 0, 0)}
+				switch node.NodeType {
+				case planpb.Node_PROJECT:
+					node.ProjectList = append(node.ProjectList, DeepCopyExpr(cast), DeepCopyExpr(random))
+				case planpb.Node_JOIN:
+					other := DeepCopyNode(q.Nodes[0])
+					other.NodeId = int32(len(q.Nodes))
+					q.Nodes = append(q.Nodes, other)
+					node.Children = append(node.Children, other.NodeId)
+					node.JoinType = planpb.Node_INNER
+					node.OnList = []*planpb.Expr{makeRuntimeFilterTestEq(typ, 0, 1, 0, 0)}
+				}
+				node.NodeId = int32(len(q.Nodes))
+				q.Nodes = append(q.Nodes, &node)
+				q.Steps[0] = node.NodeId
+			}
+			got := LocalRuntimeFilterDomains(q, ndv)
+			// Revalidate the original hint even when planning refused it.
+			q.LocalRuntimeFilterDomains = plain
+			valid := ValidLocalRuntimeFilterDomains(DeepCopyQuery(q))
+			if tc.allowed {
+				require.Equal(t, plain, got)
+				require.Equal(t, plain, valid)
+			} else {
+				require.Empty(t, got)
+				require.Empty(t, valid)
+			}
 		})
 	}
 }
