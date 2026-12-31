@@ -241,6 +241,39 @@ so a 16-byte read from that position fits in the full answer array.
 Subtracting the first run number modulo 256 gives offsets from 0 to 15
 even across a byte boundary. The scalar loop handles any remaining rows.
 
+### Applying a scan predicate before a Bloom probe
+
+In TPC-H Q8 the date range keeps about 30% of the orders. Testing the
+range first lets the reader skip most lookups in an 8 MiB Bloom filter.
+The join still checks every candidate that passes both tests.
+
+[TableScan](../../pkg/sql/colexec/table_scan/local_domain.go) offers this
+choice for one domain and an exact predicate on one fixed-width column.
+Both the scan and runtime predicates must be total. The block needs at
+least 1,024 rows, a mask large enough for the block and ordinary flat
+keys. While a bitmap trial is possible, the full probe retains control
+of sampling, coordination and cancellation.
+
+Once the worker has settled on Bloom probes,
+[PreferSelected](../../pkg/sql/colexec/runtimefilter/local_domain_bitmap.go)
+uses the number of rows in the exact predicate's mask. At most a quarter
+of the block always qualifies. Since
+[PR #37094](https://github.com/matrixorigin/matrixone/pull/37094), a
+filter larger than 1 MiB can also qualify above a quarter and up to a
+third. Only in this range does the worker compare the first 1,024 stored
+keys with their neighbors. The first key starts a run. If more than half
+start runs, gathering the selected keys saves enough lookups to pay for
+decoding the mask. Longer runs favor the full probe, which can reuse
+answers for adjacent equal keys.
+
+The sample reads the stored values without copying the NULL bitmap.
+It only chooses the order of the tests. The actual probe handles NULLs.
+If the mask is unavailable or the selection is too broad, the worker
+skips this decision for the next 15 eligible blocks.
+`RuntimeDomainPredicateFirstRows` counts the original rows of blocks
+that used the selection. `RuntimeDomainTestedRows` counts the keys
+tested, including only the selected rows on those blocks.
+
 ### Domain state transitions
 
 | State | Event | Result |
