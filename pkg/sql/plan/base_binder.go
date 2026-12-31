@@ -981,6 +981,11 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		if binding != nil {
 			resolvedBinding = binding
 			colPos = binding.FindColumn(col)
+			if binding.graph != nil {
+				if err := binding.checkGraphReference(b.GetContext(), astExpr, colPos); err != nil {
+					return nil, err
+				}
+			}
 			if binding.dmlStorageColumns != nil {
 				if _, physical := b.ctx.dmlPhysicalRefs[astExpr]; physical {
 					if pos, ok := binding.dmlStorageColumns[col]; ok {
@@ -1107,6 +1112,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	parent := b.ctx.parentQuery()
 
 	if parent == nil {
+		if resolvedBinding != nil && resolvedBinding.graph != nil {
+			return nil, graphUnknownPropertyError(b.GetContext(), astExpr)
+		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
 		}
@@ -1123,8 +1131,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 
 	if err == nil {
 		b.ctx.isCorrelated = true
+	} else if resolvedBinding != nil && resolvedBinding.graph != nil &&
+		(moerr.IsMoErrCode(err, moerr.ErrBadFieldError) ||
+			moerr.IsMoErrCode(err, moerr.ErrInvalidInput) && !b.outerNamespaceResolved(db, table)) {
+		// A missing property can bind farther out. Keep graph diagnostics
+		// only when the delegated lookup also failed to find the name.
+		err = graphUnknownPropertyError(b.GetContext(), astExpr)
 	} else if joinOnUnresolved != nil && moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
-		!b.joinOnNamespaceResolved(db, table) {
+		!b.outerNamespaceResolved(db, table) {
 		// The delegated lookup walks outward with the same qualified
 		// reference, and an InvalidInput it returns is not proof by
 		// itself: a binding context that owns the namespace can also
@@ -1143,7 +1157,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	return
 }
 
-// joinOnNamespaceResolved reports whether any binding context that a
+// outerNamespaceResolved reports whether any binding context that a
 // delegated parent lookup walks holds a binding for the qualified table
 // namespace: the binder-bearing ancestor chain, skipping the binder-less
 // contexts the parent delegation never binds against, with the same
@@ -1151,7 +1165,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 // namespace owned by an outer context means that context binds against it,
 // so a delegated InvalidInput born there is a column-level failure of the
 // owned namespace rather than a missing namespace.
-func (b *baseBinder) joinOnNamespaceResolved(db, table string) bool {
+func (b *baseBinder) outerNamespaceResolved(db, table string) bool {
 	for c := b.ctx.parent; c != nil; c = c.parent {
 		if c.binder == nil {
 			continue

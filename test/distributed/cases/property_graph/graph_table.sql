@@ -82,6 +82,26 @@ select * from graph_table(org_graph match (a where a.id <= 2)
     where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)
     columns (a.id)) order by id;
 
+-- A derived table's alias is not visible in its defining query.
+select a.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2)
+    columns ((select a.id from (select a.id) a) as n)) g) as total
+    from employee a where a.id <= 2 order by a.id;
+select a.id, (select sum((select a.id from (select a.id) a)) from employee a where a.id <= 2) as total
+    from employee a where a.id <= 2 order by a.id;
+
+-- A detached ORDER BY sees the local employee. Alice sorts before Robin.
+select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id as src,
+    ((select id as x from employee a where id <= 2) order by a.name, x limit 1) as n)) g order by src;
+select a.id as src, ((select id as x from employee a where id <= 2) order by a.name, x limit 1) as n
+    from employee a where a.id <= 2 order by src;
+
+-- The later CROSS JOIN alias is outside the earlier ON clause.
+select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id as src,
+    (select max(b.id) from employee b join employee z on b.id = a.id
+        cross join (select 7 as id) a) as n)) g order by src;
+select a.id as src, (select max(b.id) from employee b join employee z on b.id = a.id
+    cross join (select 7 as id) a) as n from employee a where a.id <= 2 order by src;
+
 -- Generated slots must leave outer references visible and missing columns unresolved.
 select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
     from (select id as graph_match from employee where id <= 2) f order by f.graph_match;

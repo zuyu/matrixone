@@ -293,7 +293,7 @@ func (s graphScope) variable(ctx context.Context, name string) (graphVariable, e
 		if domain.repeated {
 			return v, graphRepeatedVariableError(ctx, name)
 		}
-		return v, moerr.NewNotSupportedf(ctx, "GRAPH_TABLE element predicate referencing another element's variable %s", name)
+		return v, graphOtherElementError(ctx, name)
 	}
 	return v, moerr.NewInvalidInputf(ctx, "unknown graph variable %s", name)
 }

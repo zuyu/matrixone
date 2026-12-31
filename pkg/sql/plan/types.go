@@ -416,6 +416,7 @@ type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
+	graphScopes map[*tree.SelectClause]*graphExprPlan
 	// A single unfiltered shortest-path search feeding a result aggregate.
 	graphArrival *graphArrival
 	// graphScans holds the table references a GRAPH_TABLE generated for its
@@ -1384,6 +1385,7 @@ type BindContext struct {
 	bindings       []*Binding
 	bindingByTag   map[int32]*Binding //rel_pos
 	bindingByTable map[string]*Binding
+	graphVars      map[string]*Binding // qualified references only
 	bindingByCol   map[string]*Binding
 	// recursiveRef is the binding of the recursive CTE's reference to itself
 	// when the FROM item of this context contains it. Its columns are not in
@@ -1705,6 +1707,7 @@ type syntheticStarOrdinal struct {
 }
 
 type Binding struct {
+	graph  *graphVariableDomain // non-nil for a deferred graph variable
 	tag    int32
 	nodeId int32
 	// A sequential UPDATE binds RHS expressions against a projection of the

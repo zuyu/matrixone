@@ -13051,6 +13051,12 @@ func (builder *QueryBuilder) bindSelectClause(
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
 	}
+	if scope := builder.graphScopes[clause]; scope != nil {
+		delete(builder.graphScopes, clause)
+		if err = scope.installGraphScope(ctx); err != nil {
+			return
+		}
+	}
 	if clause.PaginationForwardProjectedCarry && len(ctx.bindings) == 1 {
 		// The synthetic carrier is SELECT * over one derived input.
 		// Share its immutable slot metadata without publishing bindings in

@@ -60,17 +60,14 @@ func (v graphProbeValues) pathLength(path string) (tree.Expr, error) {
 }
 
 // graphExprRewriter rewrites the graph property references of one GRAPH_TABLE
-// expression. It walks a closed set of node kinds and rejects any other kind
-// by name, so a reference can never reach the binder unrewritten.
-//
-// Outside subqueries every name must be a qualified property reference.
-// Inside a subquery, a qualified name whose qualifier is a graph variable not
-// shadowed by the subquery's own tables is a correlated property reference;
-// every other name belongs to the subquery.
+// expression. Outside subqueries every name must be a qualified property.
+// Inside subqueries the deferred scope leaves name resolution to the SQL
+// binder. Start filters and case-sensitive mode still track shadowing here.
 type graphExprRewriter struct {
 	ctx       context.Context
 	values    graphValues
 	variables map[string]*graphVariableDomain
+	scoped    bool
 	inColumns bool              // MATCHNUM is available only in COLUMNS
 	inTableFn bool              // inside the arguments of a table function
 	shadow    []map[string]bool // table names of the enclosing subquery blocks
@@ -188,8 +185,13 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 	if len(r.shadow) == 0 {
 		return r.values.property(n)
 	}
-	// Inside a subquery: only unshadowed graph variables are rewritten.
 	if n.Star || n.NumParts != 2 {
+		return n, nil
+	}
+	if r.scoped {
+		if v, ok := r.values.(graphSlotValues); ok {
+			return n, v.reserveCandidate(n, r.inTableFn)
+		}
 		return n, nil
 	}
 	qualifier := graphVariableName(n)
@@ -213,7 +215,7 @@ func (r *graphExprRewriter) checkTableFunctionArgument(e tree.NodeFormatter) err
 		return nil
 	}
 	return r.fail(func() error {
-		return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE value %s in the arguments of a table function", tree.String(e, dialect.MYSQL))
+		return graphTableArgumentError(r.ctx, e)
 	})
 }
 

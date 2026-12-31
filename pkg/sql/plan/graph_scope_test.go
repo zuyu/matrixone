@@ -1,0 +1,58 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/stretchr/testify/require"
+)
+
+func TestGraphRestrictionClone(t *testing.T) {
+	name := graphColumn("a", "id")
+	name.GraphRestriction = graphOtherElement
+	cloned := cloneTreeExpr(name).(*tree.UnresolvedName)
+	require.NotSame(t, name, cloned)
+	require.Equal(t, name.GraphRestriction, cloned.GraphRestriction)
+}
+
+func TestGraphSubqueryBindings(t *testing.T) {
+	c := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, c, "create property graph g vertex tables (pgq_employee as v key (id) label person properties (id, name))")
+
+	// Each of these causes the binder to copy a restricted reference.
+	for _, q := range []string{
+		"select count(*) from pgq_employee b group by a.id",
+		"select row_number() over (order by a.id) from pgq_employee b limit 1",
+		"(select id from pgq_employee b limit 2) order by abs(id-a.id), id limit 1",
+		"(select id from pgq_employee b limit 2) order by (select a.id), id limit 1",
+	} {
+		_, err := buildGraphPlan(t, c, "select * from graph_table(g match (s where s.id=("+q+")), (a) columns (s.id)) gt")
+		require.ErrorContains(t, err, "another element's variable a", q)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), q)
+	}
+
+	// A local a wins even in a restricted position.
+	_, err := buildGraphPlan(t, c, "select * from graph_table(g match (s where s.id=(select max(a.id) from pgq_employee a)), (a) columns (s.id)) gt")
+	require.NoError(t, err)
+
+	// A property used only inside a nested graph has no slot. Do not read
+	// the same-named column from the outer employee.
+	_, err = buildGraphPlan(t, c, "select a.id, (select max(n) from graph_table(g match (a) columns (a.id, "+
+		"(select max(n) from graph_table(g match (b) columns ((select a.name) as n)) z) as n)) gt) from pgq_employee a")
+	require.ErrorContains(t, err, "GRAPH_TABLE property a.name is not readable from a nested GRAPH_TABLE")
+}

@@ -196,13 +196,22 @@ func (p *graphPatternPlanner) build() (int32, error) {
 		p.query = clause
 	}
 	if p.exprs.deferred {
-		p.query = p.exprs.outer(p.query)
+		p.query = p.exprs.outer(p.builder, p.query)
 	}
 	query := &tree.Select{Select: p.query}
 	if len(p.ctes) > 0 {
 		query.With = &tree.With{IsRecursive: true, CTEs: p.ctes}
 	}
 	id, _, err := p.builder.buildTable(query, p.ctx, nil)
+	if err == nil && p.exprs.domains != nil {
+		want := 1
+		if p.exprs.matchNumber != "" {
+			want++
+		}
+		if p.exprs.installed != want {
+			return 0, moerr.NewInternalError(ctx, "missing GRAPH_TABLE binding scope")
+		}
+	}
 	return id, err
 }
 

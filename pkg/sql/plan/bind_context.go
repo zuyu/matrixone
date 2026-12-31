@@ -1385,6 +1385,9 @@ func sameHavingColumnReference(ctx *BindContext, left, right *tree.UnresolvedNam
 // is a miss, while multiple implicit system table matches end parent lookup.
 func (bc *BindContext) resolveTableBinding(db, table string) (binding *Binding, ambiguous bool) {
 	binding = bc.bindingByTable[table]
+	if binding == nil && db == "" && bc.graphVars != nil {
+		return bc.graphVars[table], false
+	}
 	if binding != nil && (db == "" || binding.db != "" &&
 		(db == binding.db || db == tree.NewCStr(binding.db, bc.lower).Compare() ||
 			(slices.Contains(mysql.CaseInsensitiveDbs, binding.db) && strings.EqualFold(db, binding.db)))) {

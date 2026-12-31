@@ -148,6 +148,38 @@ columns (a.id)) order by id;
 ➤ id[-5,64,0]  𝄀
 1  𝄀
 2
+select a.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2)
+columns ((select a.id from (select a.id) a) as n)) g) as total
+from employee a where a.id <= 2 order by a.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3
+select a.id, (select sum((select a.id from (select a.id) a)) from employee a where a.id <= 2) as total
+from employee a where a.id <= 2 order by a.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3
+select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id as src,
+((select id as x from employee a where id <= 2) order by a.name, x limit 1) as n)) g order by src;
+➤ src[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  2
+select a.id as src, ((select id as x from employee a where id <= 2) order by a.name, x limit 1) as n
+from employee a where a.id <= 2 order by src;
+➤ src[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  2
+select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id as src,
+(select max(b.id) from employee b join employee z on b.id = a.id
+cross join (select 7 as id) a) as n)) g order by src;
+➤ src[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select a.id as src, (select max(b.id) from employee b join employee z on b.id = a.id
+cross join (select 7 as id) a) as n from employee a where a.id <= 2 order by src;
+➤ src[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
 select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
 from (select id as graph_match from employee where id <= 2) f order by f.graph_match;
 ➤ graph_match[-5,64,0]  ¦  matches[-5,64,0]  𝄀

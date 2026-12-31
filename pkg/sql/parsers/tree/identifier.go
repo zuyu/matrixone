@@ -76,6 +76,10 @@ type UnresolvedName struct {
 	//the name ends with a star. then the first element is empty in the Parts
 	Star bool
 
+	// GraphRestriction records a use that is forbidden only if binding
+	// resolves this name to a graph value. It follows copies of the expression.
+	GraphRestriction uint8
+
 	// CStrParts are the name components (at most 4: column, table, db/schema, catalog.), in reverse order.
 	CStrParts CStrParts
 }
