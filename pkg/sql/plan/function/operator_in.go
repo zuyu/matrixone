@@ -16,6 +16,7 @@ package function
 
 import (
 	"bytes"
+	"encoding/binary"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -41,11 +42,12 @@ type opOperatorFixedIn[T TGenericOfIn] struct {
 }
 
 type opOperatorStrIn struct {
-	ready    bool
-	hasNull  bool
-	padSpace bool
-	typ      types.Type
-	mp       map[string]bool
+	ready        bool
+	hasNull      bool
+	padSpace     bool
+	shortStrings bool
+	typ          types.Type
+	mp           map[string]bool
 }
 
 func newOpOperatorFixedIn[T TGenericOfIn]() *opOperatorFixedIn[T] {
@@ -100,6 +102,7 @@ func (op *opOperatorFixedIn[T]) init(tuple *vector.Vector) {
 func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 	op.ready = true
 	op.hasNull = false
+	op.shortStrings = false
 	op.typ = *tuple.GetType()
 	// The left operand is the resolved comparison domain for an IN
 	// expression. A prepared/literal list can arrive with the transport
@@ -131,6 +134,9 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 		return
 	}
 
+	// Bound the original list size, even if many members are duplicates.
+	short := left != nil && isStringInType(left.GetType().Oid) && isStringInType(tuple.GetType().Oid) &&
+		!types.IsUnicodeCollation(op.typ.Charset) && tuple.Length() > 0 && tuple.Length() <= maxLinearStringIn
 	op.mp = make(map[string]bool)
 	for i := uint64(0); i < uint64(tuple.Length()); i++ {
 		v, null := p.GetStrValue(i)
@@ -138,8 +144,11 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 			op.hasNull = true
 			continue
 		}
-		op.mp[string(op.keyBytes(v))] = true
+		key := op.keyBytes(v)
+		short = short && len(key) <= maxStringInKeyBytes
+		op.mp[string(key)] = true
 	}
+	op.shortStrings = short && !op.hasNull
 }
 
 func (op *opOperatorStrIn) keyBytes(value []byte) []byte {
@@ -258,9 +267,66 @@ func (op *opOperatorFixedIn[T]) probeShortDecimals(probe, result *vector.Vector,
 	return nil
 }
 
+const (
+	maxLinearStringIn   = 8
+	maxStringInKeyBytes = 7
+)
+
+func isStringInType(oid types.T) bool {
+	return oid == types.T_char || oid == types.T_varchar
+}
+
+// Pack up to seven normalized bytes. The high byte records the length so a
+// trailing NUL is significant. Overlapping loads agree on the shared bytes
+// and never read past the end of the value.
+func packStringInKey(v []byte) uint64 {
+	n := len(v)
+	key := uint64(n) << 56
+	switch {
+	case n >= 4:
+		return key | uint64(binary.LittleEndian.Uint32(v)) | uint64(binary.LittleEndian.Uint32(v[n-4:]))<<(8*(n-4))
+	case n >= 2:
+		return key | uint64(binary.LittleEndian.Uint16(v)) | uint64(binary.LittleEndian.Uint16(v[n-2:]))<<(8*(n-2))
+	case n == 1:
+		return key | uint64(v[0])
+	default:
+		return key
+	}
+}
+
+func (op *opOperatorStrIn) probeShortStrings(probe *vector.Vector, result vector.FunctionResultWrapper, length int, negate bool) error {
+	// Use the owned keys. The original list vector may already have been reused.
+	var keys [maxLinearStringIn]uint64
+	members := keys[:0]
+	for key := range op.mp {
+		members = append(members, packStringInKey([]byte(key)))
+	}
+
+	result.UseOptFunctionParamFrame(1)
+	p := vector.OptGetBytesParamFromWrapper(result, 0, probe)
+	rs := vector.MustFunctionResult[bool](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p.GetStrValue(i)
+		var match bool
+		if !null {
+			key := op.keyBytes(v)
+			found := len(key) <= maxStringInKeyBytes && slices.Contains(members, packStringInKey(key))
+			match = found != negate
+		}
+		if err := rs.Append(match, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[0], parameters[1])
+	}
+
+	if op.shortStrings && length >= 64 && !parameters[0].IsConst() && !parameters[0].IsDict() {
+		return op.probeShortStrings(parameters[0], result, length, false)
 	}
 
 	result.UseOptFunctionParamFrame(1)
@@ -291,6 +357,10 @@ func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector
 func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[0], parameters[1])
+	}
+
+	if op.shortStrings && length >= 64 && !parameters[0].IsConst() && !parameters[0].IsDict() {
+		return op.probeShortStrings(parameters[0], result, length, true)
 	}
 
 	result.UseOptFunctionParamFrame(1)
