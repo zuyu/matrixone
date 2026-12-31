@@ -94,6 +94,13 @@ func pairProbe(groups, rows, run int, hits uint64, spread func(uint64) uint64) p
 	return probe
 }
 
+func activePairFilter(it Iterator) *hashtable.PairFilter {
+	if pairs := it.(*int64PairIterator).pairs; pairs != nil {
+		return pairs.active
+	}
+	return nil
+}
+
 func TestPairLookupsFindWhatTheTableHas(t *testing.T) {
 	const groups = 12_000
 	plain := func(v uint64) uint64 { return v }
@@ -129,7 +136,7 @@ func TestPairLookupsFindWhatTheTableHas(t *testing.T) {
 						values, zvalues, err := it.Find(i, n, vecs)
 						require.NoError(t, err)
 						require.Len(t, values, n)
-						used = used || (*strHashmapIterator)(it.(*int64PairIterator)).pairs.active != nil
+						used = used || activePairFilter(it) != nil
 						for j := range values {
 							if want[[2]uint64{probe.first[i+j], probe.second[i+j]}] != (values[j] != 0) || zvalues[j] != 1 {
 								t.Fatalf("row %d: value %d, zvalue %d", i+j, values[j], zvalues[j])
@@ -163,7 +170,7 @@ func TestPairLookupsNeedLargeFlatInput(t *testing.T) {
 		_, _, err := it.Find(i, UnitLimit, vecs)
 		require.NoError(t, err)
 	}
-	require.Nil(t, (*strHashmapIterator)(it.(*int64PairIterator)).pairs.active)
+	require.Nil(t, activePairFilter(it))
 
 	// A NULL in a later batch takes the ordinary path for that batch.
 	large := newPairMap(t, mp, pairBuild(12_000, plain), true)
@@ -173,7 +180,7 @@ func TestPairLookupsNeedLargeFlatInput(t *testing.T) {
 		_, _, err := it.Find(i, UnitLimit, vecs)
 		require.NoError(t, err)
 	}
-	require.NotNil(t, (*strHashmapIterator)(it.(*int64PairIterator)).pairs.active)
+	require.NotNil(t, activePairFilter(it))
 	vecs[1].GetNulls().Add(3)
 	_, zvalues, err := it.Find(0, UnitLimit, vecs)
 	require.NoError(t, err)
@@ -221,7 +228,7 @@ func TestPairLookupsShareOneFilter(t *testing.T) {
 					}
 				}
 			}
-			filters[w] = (*strHashmapIterator)(it.(*int64PairIterator)).pairs.active
+			filters[w] = activePairFilter(it)
 		}()
 	}
 	wg.Wait()
