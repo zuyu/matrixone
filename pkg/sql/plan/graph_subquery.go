@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -148,7 +150,7 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 			}
 		}
 	}
-	_, replacingSlots := r.values.(graphSlotValues)
+	slots, replacingSlots := r.values.(graphSlotValues)
 	for i := range c.Exprs {
 		item := &c.Exprs[i]
 		if isGraphStar(item.Expr) {
@@ -158,7 +160,7 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 		// Save it before rewriting in place, so SELECT a.id still exports id
 		// even when it becomes a reference to the slot named "a.id".
 		var before *graphSelectOutput
-		_, bareColumn := item.Expr.(*tree.UnresolvedName)
+		name, bareColumn := item.Expr.(*tree.UnresolvedName)
 		if replacingSlots && (item.As == nil || item.As.Empty()) {
 			before = newGraphSelectOutput(item.Expr)
 		}
@@ -169,6 +171,16 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 		item.Expr = rewritten
 		if before == nil {
 			continue
+		}
+		// Keep the explicit alias the slot rewrite gave a bare property.
+		// ROLLUP with a window uses it for ORDER BY. The binder still
+		// resolves the original qualified name.
+		if r.scoped && bareColumn && name.NumParts == 2 {
+			qualifier := graphVariableName(name)
+			key := graphSlotKey{kind: graphSlotValue, variable: qualifier, property: strings.ToLower(name.ColName())}
+			if _, reserved := slots.plan.slotIndex[key]; reserved && r.shadowed[qualifier] == 0 {
+				item.As = tree.NewCStr(before.heading, 1)
+			}
 		}
 		after := newGraphSelectOutput(rewritten)
 		if after.heading == before.heading && after.columnName == before.columnName {
