@@ -95,6 +95,16 @@ func TestGraphUnqualifiedProperty(t *testing.T) {
 	_, err = buildGraphPlan(t, c, "select * from graph_table(two match (s is person), (a is other) columns (s.id, (select a.name) as n, (select sum(result) from generate_series(1, length(name)) x) as m)) gt")
 	require.ErrorContains(t, err, "in the arguments of a table function")
 
+	// name is no property of the nested graph, so its restrictions do not apply.
+	registerGraph(t, c, "create property graph ids vertex tables (pgq_employee as v key (id) label person properties (id))")
+	for _, inner := range []string{
+		"(b where exists (select 1 from pgq_reports r where length(name) = src)) columns (b.id as i)",
+		"(b) columns ((select sum(result) from generate_series(1, length(name)) x) as i)",
+	} {
+		_, err = buildGraphPlan(t, c, "select * from graph_table(two match (a is other) columns ((select a.name) as z, (select count(*) from graph_table(ids match "+inner+") y) as n)) gt")
+		require.NoError(t, err, inner)
+	}
+
 	// A local column wins, and a column that is no property reads outward.
 	for _, q := range []string{"select max(id) from pgq_employee b", "select manager_id"} {
 		_, err := buildGraphPlan(t, c, fmt.Sprintf(outer, q))

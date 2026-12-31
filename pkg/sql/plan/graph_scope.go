@@ -51,23 +51,30 @@ func (v graphSlotValues) reserveCandidate(n *tree.UnresolvedName, inTableFn bool
 	return nil
 }
 
-// markUnqualified records a restricted use of a name without a qualifier. The
-// walker cannot tell whether it is a property of another element, but a
-// property of the element whose predicate this is stays readable.
+// markUnqualified records a restricted use of a name without a qualifier that
+// can be a property of this graph. A name that is none is left unmarked: it can
+// be a property of an enclosing GRAPH_TABLE, which the restriction is not about.
+// A property of the element whose predicate this is stays readable.
 func (v graphSlotValues) markUnqualified(n *tree.UnresolvedName, inTableFn bool) error {
-	if inTableFn {
-		n.GraphRestriction = graphTableArgument
+	if !inTableFn && !v.restricted {
 		return nil
 	}
-	if !v.restricted {
-		return nil
-	}
-	if domain := v.planner.domains[v.local]; domain != nil {
-		if _, known, err := domain.propertyType(v.ctx, strings.ToLower(n.ColName())); err != nil || known {
+	property, other := strings.ToLower(n.ColName()), false
+	for variable, domain := range v.planner.domains {
+		_, known, err := domain.propertyType(v.ctx, property)
+		if err != nil {
 			return err
 		}
+		if known && !inTableFn && variable == v.local {
+			return nil
+		}
+		other = other || known
 	}
-	n.GraphRestriction = graphOtherElement
+	if other && inTableFn {
+		n.GraphRestriction = graphTableArgument
+	} else if other {
+		n.GraphRestriction = graphOtherElement
+	}
 	return nil
 }
 
