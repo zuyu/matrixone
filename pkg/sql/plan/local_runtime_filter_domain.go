@@ -118,13 +118,23 @@ func newLocalDomainProof(q *planpb.Query, root int32) *localDomainProof {
 	if tree == nil {
 		return nil
 	}
+	// Key lineage stops at AGG. A domain below it only removes rows that
+	// a join below it would discard, so projections above it see the same
+	// groups. Elsewhere skipping a projection could hide errors or effects.
+	aboveAgg := make(map[int32]bool)
+	for _, id := range slices.Backward(tree.order) {
+		n := q.Nodes[id]
+		if n.NodeType == planpb.Node_AGG {
+			aboveAgg[id] = n.Limit == nil && n.Offset == nil
+		} else if len(n.Children) == 1 && aboveAgg[n.Children[0]] {
+			aboveAgg[id] = true
+		}
+	}
 	p := &localDomainProof{query: q, tree: tree, parents: make(map[localDomainColumn]localDomainColumn), builds: make(map[localDomainColumn]bool)}
 	for _, id := range tree.order {
 		n := q.Nodes[id]
-		// A domain can remove rows before these physical projections run.
-		// Keep fallible/volatile computed projections on ordinary execution;
-		// key lineage alone cannot prove their evaluation may be skipped.
-		if n.NodeType == planpb.Node_TABLE_SCAN || n.NodeType == planpb.Node_JOIN || n.NodeType == planpb.Node_PROJECT {
+		if n.NodeType == planpb.Node_TABLE_SCAN || n.NodeType == planpb.Node_JOIN ||
+			(n.NodeType == planpb.Node_PROJECT && !aboveAgg[id]) {
 			for _, projected := range n.ProjectList {
 				if projected == nil || projected.GetCol() == nil {
 					return nil

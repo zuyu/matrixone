@@ -42,6 +42,11 @@ domain already produced for an equijoin. An ancestor INNER join may apply a
 single component of a composite key as a necessary condition when lineage proves
 it. Filters and direct column projections are transparent only where the existing
 safety checks prove that skipping input cannot suppress observable errors.
+A computed PROJECT may remain above an aggregate if following its single
+child through unary operators reaches an AGG without LIMIT or OFFSET before
+any join or scan. Key lineage stops at the aggregate. The joins below it
+discard the same rows with or without the domain, so the projection sees the
+same groups. Computed scan and join projections still prevent a domain.
 
 For Q9, filtered PART.p_partkey is a necessary domain for both PARTSUPP.ps_partkey
 and LINEITEM.l_partkey. The former feeds the PART join; the latter also feeds the
