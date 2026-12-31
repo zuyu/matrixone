@@ -185,7 +185,13 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 	if len(r.shadow) == 0 {
 		return r.values.property(n)
 	}
-	if n.Star || n.NumParts != 2 {
+	if n.Star || n.NumParts > 2 {
+		return n, nil
+	}
+	if n.NumParts == 1 {
+		if v, ok := r.values.(graphSlotValues); ok && r.scoped {
+			return n, v.markUnqualified(n, r.inTableFn)
+		}
 		return n, nil
 	}
 	if r.scoped {

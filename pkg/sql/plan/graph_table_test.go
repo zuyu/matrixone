@@ -1001,10 +1001,10 @@ func TestGraphTableAnyShortestStartConditionNames(t *testing.T) {
 			require.ErrorContains(t, build(prepare, shortest), tc.want, shortest)
 		}
 	}
-	// Without ANY SHORTEST, a property without its variable is an error of its own.
+	// Without ANY SHORTEST, two variables have the property.
 	shortest, plain := both("split_graph", "(a where exists (select 1 from pgq_reports r where name = 'x'))", "-[is reports_to]->+(b) columns (a.name as a))")
 	for _, prepare := range []bool{false, true} {
-		require.ErrorContains(t, build(prepare, plain), "unqualified column name in a GRAPH_TABLE subquery is a property of graph variables a, b")
+		require.ErrorContains(t, build(prepare, plain), "ambiguous column reference 'name'")
 		require.ErrorContains(t, build(prepare, shortest), "column name does not exist")
 	}
 	for _, sql := range []string{

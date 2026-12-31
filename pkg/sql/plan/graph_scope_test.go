@@ -59,25 +59,47 @@ func TestGraphSubqueryBindings(t *testing.T) {
 }
 
 func TestGraphUnqualifiedProperty(t *testing.T) {
-	c := newGraphTestCompiler(t, graphEmployeeDDL)
+	c := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(t, c, "create property graph g vertex tables (pgq_employee as v key (id) label person properties (id, name))")
 	const outer = "select o.id, (select max(n) from graph_table(g match (a) columns ((%s) as n)) gt) from pgq_employee o"
 
-	// Without the check, id would read the outer employee.
+	// id is the vertex's, as it would be the column of a table a. The outer
+	// employee must not supply it.
 	for _, q := range []string{
-		"select id",
+		"select id + a.id",
 		"select max(a.id) from (select a.id, row_number() over (order by a.id) as rn group by a.id with rollup having id = 2) a",
-		"select max(d.id) from (select (a.id), row_number() over (order by a.id) as rn group by a.id with rollup having id = 2) d",
+		"select max(d.x) from (select a.id + 0 as x, row_number() over (order by a.id) as rn group by a.id with rollup having id = 2) d",
 	} {
 		_, err := buildGraphPlan(t, c, fmt.Sprintf(outer, q))
-		require.ErrorContains(t, err, "unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id", q)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), q)
+		require.NoError(t, err, q)
+		_, err = buildGraphPlan(t, c, "select * from graph_table(g match (a) columns (("+q+") as n)) gt")
+		require.NoError(t, err, q)
 	}
+	// Nothing else reads the property, so no slot carries it.
+	_, err := buildGraphPlan(t, c, fmt.Sprintf(outer, "select id"))
+	require.ErrorContains(t, err, "unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+
+	// Copies of an unqualified name keep the restriction too.
+	registerGraph(t, c, "create property graph two vertex tables (pgq_employee as v key (id) label person properties (id), pgq_employee as w key (id) label other properties (name))")
+	for _, q := range []string{
+		"select count(*) from pgq_reports r group by name",
+		"select row_number() over (order by name) from pgq_reports r limit 1",
+		"(select id from pgq_reports r limit 2) order by length(name), id limit 1",
+	} {
+		_, err = buildGraphPlan(t, c, "select * from graph_table(two match (s is person where s.id=("+q+")), (a is other) columns (s.id, (select a.name) as n)) gt")
+		require.ErrorContains(t, err, "another element's variable a", q)
+	}
+	_, err = buildGraphPlan(t, c, "select * from graph_table(two match (s is person where exists (select 1 from pgq_reports r where src = s.id and dst = id)), (a is other) columns (s.id, (select a.name) as n)) gt")
+	require.NoError(t, err)
+	_, err = buildGraphPlan(t, c, "select * from graph_table(two match (s is person), (a is other) columns (s.id, (select a.name) as n, (select sum(result) from generate_series(1, length(name)) x) as m)) gt")
+	require.ErrorContains(t, err, "in the arguments of a table function")
+
 	// A local column wins, and a column that is no property reads outward.
 	for _, q := range []string{"select max(id) from pgq_employee b", "select manager_id"} {
 		_, err := buildGraphPlan(t, c, fmt.Sprintf(outer, q))
 		require.NoError(t, err, q)
 	}
-	_, err := buildGraphPlan(t, c, "select * from graph_table(g match (b), (a) columns ((select id) as n)) gt")
-	require.ErrorContains(t, err, "is a property of graph variables a, b; write a.id")
+	_, err = buildGraphPlan(t, c, "select * from graph_table(g match (b), (a) columns ((select id) as n)) gt")
+	require.ErrorContains(t, err, "ambiguous column reference 'id'")
 }

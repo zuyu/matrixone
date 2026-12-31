@@ -51,6 +51,26 @@ func (v graphSlotValues) reserveCandidate(n *tree.UnresolvedName, inTableFn bool
 	return nil
 }
 
+// markUnqualified records a restricted use of a name without a qualifier. The
+// walker cannot tell whether it is a property of another element, but a
+// property of the element whose predicate this is stays readable.
+func (v graphSlotValues) markUnqualified(n *tree.UnresolvedName, inTableFn bool) error {
+	if inTableFn {
+		n.GraphRestriction = graphTableArgument
+		return nil
+	}
+	if !v.restricted {
+		return nil
+	}
+	if domain := v.planner.domains[v.local]; domain != nil {
+		if _, known, err := domain.propertyType(v.ctx, strings.ToLower(n.ColName())); err != nil || known {
+			return err
+		}
+	}
+	n.GraphRestriction = graphOtherElement
+	return nil
+}
+
 func (plan *graphExprPlan) registerGraphScope(builder *QueryBuilder, clause *tree.SelectClause) {
 	if plan.domains == nil {
 		return
@@ -121,24 +141,32 @@ func (bc *BindContext) graphPropertyOwners(ctx context.Context, property string)
 	return owners, nil
 }
 
-// checkUnqualifiedGraphProperty rejects a name without a qualifier that a
-// subquery leaves unresolved and that names a graph property. Looking farther
-// out would read an outer table where SQL reads the nearer element.
-func (bc *BindContext) checkUnqualifiedGraphProperty(ctx context.Context, n *tree.UnresolvedName) error {
+// unqualifiedGraphProperty resolves a name without a qualifier that a
+// subquery leaves unresolved. As a column of a table, a property of exactly
+// one variable binds here. No property name reads a table farther out. It
+// returns nil when the name is no property.
+func (bc *BindContext) unqualifiedGraphProperty(ctx context.Context, n *tree.UnresolvedName) (*Binding, error) {
 	owners, err := bc.graphPropertyOwners(ctx, n.ColName())
 	if err != nil || len(owners) == 0 {
-		return err
+		return nil, err
 	}
-	return graphUnqualifiedPropertyError(ctx, n, owners)
+	if len(owners) > 1 {
+		return nil, moerr.NewInvalidInputf(ctx, "ambiguous column reference '%s'", n.ColNameOrigin())
+	}
+	b := bc.graphVars[owners[0]]
+	if b.graph.repeated {
+		return nil, graphRepeatedVariableError(ctx, b.table)
+	}
+	if b.FindColumn(n.ColName()) == NotFound {
+		return nil, graphUnqualifiedPropertyError(ctx, n, b.table)
+	}
+	return b, b.checkGraphReference(ctx, n, b.FindColumn(n.ColName()))
 }
 
-func graphUnqualifiedPropertyError(ctx context.Context, n *tree.UnresolvedName, owners []string) error {
-	column, variables := tree.String(n, dialect.MYSQL), "variable "
-	if len(owners) > 1 {
-		variables = "variables "
-	}
-	return moerr.NewNotSupportedf(ctx, "unqualified column %s in a GRAPH_TABLE subquery is a property of graph %s; write %s.%s or qualify the outer table",
-		column, variables+strings.Join(owners, ", "), owners[0], column)
+func graphUnqualifiedPropertyError(ctx context.Context, n *tree.UnresolvedName, variable string) error {
+	column := tree.String(n, dialect.MYSQL)
+	return moerr.NewNotSupportedf(ctx, "unqualified column %s in a GRAPH_TABLE subquery is a property of graph variable %s; write %s.%s or qualify the outer table",
+		column, variable, variable, column)
 }
 
 func graphTableArgumentError(ctx context.Context, e tree.NodeFormatter) error {

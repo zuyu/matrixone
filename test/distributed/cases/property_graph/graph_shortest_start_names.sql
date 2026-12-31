@@ -29,7 +29,7 @@ select * from graph_table(toward match any shortest (a is person where exists (s
 create view v_wrong as select * from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports r where manager_id = 1))-[is reports_to]->+(b) columns (a.name as a)) g;
 prepare s from 'select * from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports r where manager_id = ?))-[is reports_to]->+(b) columns (a.name as a)) g';
 -- a name of the enclosing query reads its column. Without ANY SHORTEST, a
--- property without its variable is rejected instead.
+-- property that both vertices have is ambiguous instead.
 select c.id from pgq_company c where exists (select 1 from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports x where name = 'q' and x.src = 4))-[is reports_to]->+(b) columns (a.name as a)) g) order by c.id;
 select c.id from pgq_company c where exists (select 1 from graph_table(split_graph match (a where exists (select 1 from pgq_reports x where name = 'q' and x.src = 4))-[is reports_to]->(b) columns (a.name as a)) g) order by c.id;
 select c.id from pgq_company e, pgq_company c where c.id = e.id and exists (select 1 from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports r where r.id = e.id))-[is reports_to]->+(b) columns (a.name as a)) g) order by c.id;

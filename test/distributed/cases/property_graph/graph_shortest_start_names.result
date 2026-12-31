@@ -36,7 +36,7 @@ select c.id from pgq_company c where exists (select 1 from graph_table(split_gra
 ➤ id[-5,64,0]  𝄀
 1
 select c.id from pgq_company c where exists (select 1 from graph_table(split_graph match (a where exists (select 1 from pgq_reports x where name = 'q' and x.src = 4))-[is reports_to]->(b) columns (a.name as a)) g) order by c.id;
-not supported: unqualified column name in a GRAPH_TABLE subquery is a property of graph variables a, b; write a.name or qualify the outer table
+invalid input: ambiguous column reference 'name'
 select c.id from pgq_company e, pgq_company c where c.id = e.id and exists (select 1 from graph_table(split_graph match any shortest (a where exists (select 1 from pgq_reports r where r.id = e.id))-[is reports_to]->+(b) columns (a.name as a)) g) order by c.id;
 ➤ id[-5,64,0]  𝄀
 1  𝄀
