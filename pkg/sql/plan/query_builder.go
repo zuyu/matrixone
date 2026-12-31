@@ -13051,6 +13051,29 @@ func (builder *QueryBuilder) bindSelectClause(
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
 	}
+	if p := builder.graphScopes[clause]; p != nil {
+		if len(ctx.bindings) != 1 || ctx.bindings[0].table != p.exprs.alias {
+			err = moerr.NewInternalError(builder.GetContext(), "bad graph scope input")
+			return
+		}
+		p.exprs.installed++
+		ctx.graphRestricted = p.exprs.restricted
+		ctx.graphVars = make(map[string]*Binding)
+		for _, el := range p.graphElements() {
+			if el.Variable == nil {
+				continue
+			}
+			b := *ctx.bindings[0]
+			b.table = tree.NewCStr(el.Variable.Origin(), ctx.lower).Compare()
+			b.colIdByName = make(map[string]int32)
+			for _, slot := range p.exprs.slots {
+				if slot.key.kind == graphSlotValue && slot.key.variable == el.Variable.Compare() {
+					b.colIdByName[slot.key.property] = ctx.bindings[0].FindColumn(slot.name)
+				}
+			}
+			ctx.graphVars[b.table] = &b
+		}
+	}
 	if clause.PaginationForwardProjectedCarry && len(ctx.bindings) == 1 {
 		// The synthetic carrier is SELECT * over one derived input.
 		// Share its immutable slot metadata without publishing bindings in

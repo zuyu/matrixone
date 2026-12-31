@@ -148,7 +148,7 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 			}
 		}
 	}
-	_, replacingSlots := r.values.(graphSlotValues)
+	replacingSlots := false // Spike: SQL names retain their natural headings.
 	for i := range c.Exprs {
 		item := &c.Exprs[i]
 		if isGraphStar(item.Expr) {

@@ -981,6 +981,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		if binding != nil {
 			resolvedBinding = binding
 			colPos = binding.FindColumn(col)
+			if b.ctx.graphRestricted != nil && binding == b.ctx.graphVars[table] && colPos >= 0 {
+				println("scope-bound", table, col, astExpr, b.ctx.graphRestricted[astExpr])
+			}
 			if binding.dmlStorageColumns != nil {
 				if _, physical := b.ctx.dmlPhysicalRefs[astExpr]; physical {
 					if pos, ok := binding.dmlStorageColumns[col]; ok {

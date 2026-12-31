@@ -193,6 +193,25 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 		return n, nil
 	}
 	qualifier := graphVariableName(n)
+	if v, ok := r.values.(graphSlotValues); ok {
+		d := r.variables[qualifier]
+		if d != nil && !d.repeated {
+			key := graphSlotKey{kind: graphSlotValue, variable: qualifier, property: strings.ToLower(n.ColName())}
+			if _, known, err := d.propertyType(v.ctx, key.property); err != nil {
+				return nil, err
+			} else if known {
+				v.plan.slot(key)
+				if r.inTableFn || v.restricted && v.local != qualifier {
+					if v.plan.restricted == nil {
+						v.plan.restricted = make(map[*tree.UnresolvedName]bool)
+					}
+					v.plan.restricted[n] = true
+					println("scope-candidate", qualifier, key.property, n)
+				}
+			}
+		}
+		return n, nil
+	}
 	if r.shadowed[qualifier] > 0 {
 		return n, nil
 	}

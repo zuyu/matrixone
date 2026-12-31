@@ -416,6 +416,7 @@ type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
+	graphScopes map[*tree.SelectClause]*graphPatternPlanner
 	// A single unfiltered shortest-path search feeding a result aggregate.
 	graphArrival *graphArrival
 	// graphScans holds the table references a GRAPH_TABLE generated for its
@@ -1381,10 +1382,12 @@ type BindContext struct {
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
 
-	bindings       []*Binding
-	bindingByTag   map[int32]*Binding //rel_pos
-	bindingByTable map[string]*Binding
-	bindingByCol   map[string]*Binding
+	bindings        []*Binding
+	bindingByTag    map[int32]*Binding //rel_pos
+	bindingByTable  map[string]*Binding
+	graphVars       map[string]*Binding
+	graphRestricted map[*tree.UnresolvedName]bool
+	bindingByCol    map[string]*Binding
 	// recursiveRef is the binding of the recursive CTE's reference to itself
 	// when the FROM item of this context contains it. Its columns are not in
 	// bindingByCol; see bindingOfColumn.

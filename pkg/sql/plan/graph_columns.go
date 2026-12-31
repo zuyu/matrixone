@@ -36,8 +36,10 @@ import (
 // the per-match values those expressions read (slots), and an outer query over
 // the UNION ALL evaluates COLUMNS and those predicates once.
 type graphExprPlan struct {
-	names    []string // output column names, in COLUMNS order
-	deferred bool
+	installed  int
+	restricted map[*tree.UnresolvedName]bool
+	names      []string // output column names, in COLUMNS order
+	deferred   bool
 	// deferPredicate marks, by pattern position, the element predicates the
 	// outer query evaluates; its last entry stands for the graph predicate.
 	deferPredicate []bool
@@ -140,7 +142,7 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 
 	// A table a subquery declares under the derived table's name would hide it.
 	plan.alias = "graph_table"
-	for i := 1; probe.aliases[plan.alias]; i++ {
+	for i := 1; probe.aliases[plan.alias] || p.domains[plan.alias] != nil; i++ {
 		plan.alias = "graph_table_" + strconv.Itoa(i)
 	}
 	plan.slotIndex = make(map[graphSlotKey]int)
@@ -394,12 +396,13 @@ func (plan *graphExprPlan) branchColumns(ctx context.Context, scope graphScope, 
 // deferred expressions. MATCHNUM numbers the matches that pass every
 // predicate in a query between the two, so that COLUMNS reads one number per
 // match even under aggregation.
-func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause {
+func (plan *graphExprPlan) outer(union tree.SelectStatement, p *graphPatternPlanner) *tree.SelectClause {
 	from := func(stmt tree.SelectStatement) *tree.From {
 		derived := tree.NewAliasedTableExpr(&tree.ParenTableExpr{Expr: &tree.Select{Select: stmt}}, plan.alias, nil)
 		return &tree.From{Tables: tree.TableExprs{derived}}
 	}
 	filtered := &tree.SelectClause{From: from(union)}
+	p.builder.graphScopes[filtered] = p
 	if plan.filter != nil {
 		filtered.Where = &tree.Where{Type: tree.AstWhere, Expr: plan.filter}
 	}
@@ -411,7 +414,9 @@ func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause 
 		filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphColumn(plan.alias, slot.name), As: tree.NewCStr(slot.name, 1)})
 	}
 	filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphRowNumber(), As: tree.NewCStr(plan.matchNumber, 1)})
-	return &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
+	outer := &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
+	p.builder.graphScopes[outer] = p
+	return outer
 }
 
 // graphRowNumber is ROW_NUMBER() OVER (), as the parser builds it.
