@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -102,6 +104,41 @@ func (b *Binding) checkGraphReference(ctx context.Context, n *tree.UnresolvedNam
 		return graphOtherElementError(ctx, b.table)
 	}
 	return nil
+}
+
+// graphPropertyOwners lists the graph variables that have a property, sorted.
+func (bc *BindContext) graphPropertyOwners(ctx context.Context, property string) ([]string, error) {
+	var owners []string
+	for _, name := range slices.Sorted(maps.Keys(bc.graphVars)) {
+		_, known, err := bc.graphVars[name].graph.propertyType(ctx, property)
+		if err != nil {
+			return nil, err
+		}
+		if known {
+			owners = append(owners, name)
+		}
+	}
+	return owners, nil
+}
+
+// checkUnqualifiedGraphProperty rejects a name without a qualifier that a
+// subquery leaves unresolved and that names a graph property. Looking farther
+// out would read an outer table where SQL reads the nearer element.
+func (bc *BindContext) checkUnqualifiedGraphProperty(ctx context.Context, n *tree.UnresolvedName) error {
+	owners, err := bc.graphPropertyOwners(ctx, n.ColName())
+	if err != nil || len(owners) == 0 {
+		return err
+	}
+	return graphUnqualifiedPropertyError(ctx, n, owners)
+}
+
+func graphUnqualifiedPropertyError(ctx context.Context, n *tree.UnresolvedName, owners []string) error {
+	column, variables := tree.String(n, dialect.MYSQL), "variable "
+	if len(owners) > 1 {
+		variables = "variables "
+	}
+	return moerr.NewNotSupportedf(ctx, "unqualified column %s in a GRAPH_TABLE subquery is a property of graph %s; write %s.%s or qualify the outer table",
+		column, variables+strings.Join(owners, ", "), owners[0], column)
 }
 
 func graphTableArgumentError(ctx context.Context, e tree.NodeFormatter) error {

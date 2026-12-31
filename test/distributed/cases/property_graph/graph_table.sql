@@ -102,6 +102,33 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id as s
 select a.id as src, (select max(b.id) from employee b join employee z on b.id = a.id
     cross join (select 7 as id) a) as n from employee a where a.id <= 2 order by src;
 
+-- An unqualified property name never reads a table outside the graph query.
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select max(a.id) from (select a.id, row_number() over (order by a.id) as rn
+        group by a.id with rollup having id = 2) a) as n)) g) as s
+    from employee o where o.id <= 3 order by o.id;
+select o.id, (select sum((select max(a.id) from (select a.id, row_number() over (order by a.id) as rn
+        group by a.id with rollup having id = 2) a)) from employee a where a.id <= 2) as s
+    from employee o where o.id <= 3 order by o.id;
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select max(d.x) from (select a.id + 0 as x, row_number() over (order by a.id) as rn
+        group by a.id with rollup having id = 2) d) as n)) g) as s
+    from employee o where o.id <= 3 order by o.id;
+select o.id, (select sum((select max(d.x) from (select a.id + 0 as x, row_number() over (order by a.id) as rn
+        group by a.id with rollup having id = 2) d)) from employee a where a.id <= 2) as s
+    from employee o where o.id <= 3 order by o.id;
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns ((select id) as n)) g) as s
+    from employee o where o.id <= 2 order by o.id;
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns (
+    (select id) as n, (select a.id) as m)) g) as s
+    from employee o where o.id <= 2 order by o.id;
+select * from graph_table(org_graph match (a)-[is reports_to]->(b) columns ((select id) as n)) g;
+prepare s1 from 'select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= ?) columns ((select id + a.id) as n)) g) as s from employee o where o.id <= 2 order by o.id';
+-- An outer column that is no property and a local column keep their rows.
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns ((select manager_id) as n)) g) as s
+    from employee o where o.id <= 2 order by o.id;
+select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id, (select max(id) from employee b) as n)) g order by id;
+
 -- Generated slots must leave outer references visible and missing columns unresolved.
 select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
     from (select id as graph_match from employee where id <= 2) f order by f.graph_match;

@@ -945,7 +945,13 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		table = deferred.binding.table
 		col = deferred.binding.cols[colPos]
 	} else if len(table) == 0 {
-		if binding, ok := b.ctx.bindingOfColumn(col); ok {
+		binding, ok := b.ctx.bindingOfColumn(col)
+		if !ok && depth > 0 && b.ctx.graphVars != nil {
+			if err = b.ctx.checkUnqualifiedGraphProperty(b.GetContext(), astExpr); err != nil {
+				return nil, err
+			}
+		}
+		if ok {
 			if binding != nil {
 				resolvedBinding = binding
 				relPos = binding.tag

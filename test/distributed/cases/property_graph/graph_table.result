@@ -101,7 +101,7 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
 1  ¦  null  𝄀
 2  ¦  2
 select * from graph_table(org_graph match (a) columns ((select a.id + 1 order by id) as x));
-invalid input: column id does not exist
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
 (select t.id from (select a.id group by a.id with rollup) t where t.id is not null) as x)) order by x;
 ➤ x[-5,64,0]  𝄀
@@ -136,7 +136,7 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
 1  𝄀
 2
 select * from graph_table(org_graph match (a) columns ((select a.id + 1 group by a.id with rollup order by id limit 1) as x));
-invalid input: column id does not exist
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
 (select (select t.id from (select a.id) t) as y order by y + 1) as x)) order by x;
 ➤ x[-5,64,0]  𝄀
@@ -180,6 +180,50 @@ cross join (select 7 as id) a) as n from employee a where a.id <= 2 order by src
 ➤ src[-5,64,0]  ¦  n[-5,64,0]  𝄀
 1  ¦  1  𝄀
 2  ¦  2
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns (
+(select max(a.id) from (select a.id, row_number() over (order by a.id) as rn
+group by a.id with rollup having id = 2) a) as n)) g) as s
+from employee o where o.id <= 3 order by o.id;
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
+select o.id, (select sum((select max(a.id) from (select a.id, row_number() over (order by a.id) as rn
+group by a.id with rollup having id = 2) a)) from employee a where a.id <= 2) as s
+from employee o where o.id <= 3 order by o.id;
+➤ id[-5,64,0]  ¦  s[3,38,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  2  𝄀
+3  ¦  2
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns (
+(select max(d.x) from (select a.id + 0 as x, row_number() over (order by a.id) as rn
+group by a.id with rollup having id = 2) d) as n)) g) as s
+from employee o where o.id <= 3 order by o.id;
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
+select o.id, (select sum((select max(d.x) from (select a.id + 0 as x, row_number() over (order by a.id) as rn
+group by a.id with rollup having id = 2) d)) from employee a where a.id <= 2) as s
+from employee o where o.id <= 3 order by o.id;
+➤ id[-5,64,0]  ¦  s[3,38,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  2  𝄀
+3  ¦  2
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns ((select id) as n)) g) as s
+from employee o where o.id <= 2 order by o.id;
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns (
+(select id) as n, (select a.id) as m)) g) as s
+from employee o where o.id <= 2 order by o.id;
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
+select * from graph_table(org_graph match (a)-[is reports_to]->(b) columns ((select id) as n)) g;
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variables a, b; write a.id or qualify the outer table
+prepare s1 from 'select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= ?) columns ((select id + a.id) as n)) g) as s from employee o where o.id <= 2 order by o.id';
+not supported: unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id or qualify the outer table
+select o.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2) columns ((select manager_id) as n)) g) as s
+from employee o where o.id <= 2 order by o.id;
+➤ id[-5,64,0]  ¦  s[3,38,0]  𝄀
+1  ¦  12  𝄀
+2  ¦  2
+select * from graph_table(org_graph match (a where a.id <= 2) columns (a.id, (select max(id) from employee b) as n)) g order by id;
+➤ id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  11  𝄀
+2  ¦  11
 select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
 from (select id as graph_match from employee where id <= 2) f order by f.graph_match;
 ➤ graph_match[-5,64,0]  ¦  matches[-5,64,0]  𝄀

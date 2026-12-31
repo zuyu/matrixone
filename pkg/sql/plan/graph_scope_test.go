@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -55,4 +56,28 @@ func TestGraphSubqueryBindings(t *testing.T) {
 	_, err = buildGraphPlan(t, c, "select a.id, (select max(n) from graph_table(g match (a) columns (a.id, "+
 		"(select max(n) from graph_table(g match (b) columns ((select a.name) as n)) z) as n)) gt) from pgq_employee a")
 	require.ErrorContains(t, err, "GRAPH_TABLE property a.name is not readable from a nested GRAPH_TABLE")
+}
+
+func TestGraphUnqualifiedProperty(t *testing.T) {
+	c := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, c, "create property graph g vertex tables (pgq_employee as v key (id) label person properties (id, name))")
+	const outer = "select o.id, (select max(n) from graph_table(g match (a) columns ((%s) as n)) gt) from pgq_employee o"
+
+	// Without the check, id would read the outer employee.
+	for _, q := range []string{
+		"select id",
+		"select max(a.id) from (select a.id, row_number() over (order by a.id) as rn group by a.id with rollup having id = 2) a",
+		"select max(d.id) from (select (a.id), row_number() over (order by a.id) as rn group by a.id with rollup having id = 2) d",
+	} {
+		_, err := buildGraphPlan(t, c, fmt.Sprintf(outer, q))
+		require.ErrorContains(t, err, "unqualified column id in a GRAPH_TABLE subquery is a property of graph variable a; write a.id", q)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), q)
+	}
+	// A local column wins, and a column that is no property reads outward.
+	for _, q := range []string{"select max(id) from pgq_employee b", "select manager_id"} {
+		_, err := buildGraphPlan(t, c, fmt.Sprintf(outer, q))
+		require.NoError(t, err, q)
+	}
+	_, err := buildGraphPlan(t, c, "select * from graph_table(g match (b), (a) columns ((select id) as n)) gt")
+	require.ErrorContains(t, err, "is a property of graph variables a, b; write a.id")
 }

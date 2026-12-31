@@ -982,10 +982,9 @@ func TestGraphTableAnyShortestStartConditionNames(t *testing.T) {
 			"select * from graph_table(" + graph + " match " + start + strings.Replace(strings.Replace(rest, "->+", "->", 1), "->*", "->", 1)
 	}
 	for _, tc := range []struct{ graph, start, rest, want string }{
-		// a physical column of the start that is no property, and a property
+		// a physical column of the start that is no property
 		{"split_graph", "(a where exists (select 1 from pgq_reports r where manager_id = 1))", "-[is reports_to]->+(b) columns (a.name as a))", "column manager_id does not exist"},
 		{"split_graph", "(a where exists (select 1 from pgq_reports r where manager_id = 1))", "-[is reports_to]->*(b) columns (a.name as a))", "column manager_id does not exist"},
-		{"split_graph", "(a where exists (select 1 from pgq_reports r where name = 'x'))", "-[is reports_to]->+(b) columns (a.name as a))", "column name does not exist"},
 		{"split_graph", "(a)", "-[is reports_to]->+(b) where exists (select 1 from pgq_reports r where manager_id = 1 and r.id = length(a.name)) columns (a.name as a))", "column manager_id does not exist"},
 		{"split_graph", "(a where exists (select 1 from pgq_reports x where exists (select 1 from pgq_reports y where manager_id = y.id)))", "-[is reports_to]->+(b) columns (a.name as a))", "column manager_id does not exist"},
 		{"split_graph", "(a)", "-[is reports_to]->+(b) where exists (select 1 from pgq_reports x where manager_id = 1) columns (a.name as a))", "column manager_id does not exist"},
@@ -1001,6 +1000,12 @@ func TestGraphTableAnyShortestStartConditionNames(t *testing.T) {
 			require.ErrorContains(t, build(prepare, plain), tc.want, plain)
 			require.ErrorContains(t, build(prepare, shortest), tc.want, shortest)
 		}
+	}
+	// Without ANY SHORTEST, a property without its variable is an error of its own.
+	shortest, plain := both("split_graph", "(a where exists (select 1 from pgq_reports r where name = 'x'))", "-[is reports_to]->+(b) columns (a.name as a))")
+	for _, prepare := range []bool{false, true} {
+		require.ErrorContains(t, build(prepare, plain), "unqualified column name in a GRAPH_TABLE subquery is a property of graph variables a, b")
+		require.ErrorContains(t, build(prepare, shortest), "column name does not exist")
 	}
 	for _, sql := range []string{
 		// the subquery's own column and a property of the start
