@@ -533,9 +533,13 @@ type HashBuild struct {
 	MembershipProbe bool
 	// MembershipGroup, when set, holds the membership keys its collectors gathered
 	// from the build pipelines; the hash build then does not collect them.
-	MembershipGroup  *membershipcollect.Group
-	HashOnPK         bool
-	NeedBatches      bool
+	MembershipGroup *membershipcollect.Group
+	HashOnPK        bool
+	NeedBatches     bool
+	// PairProbe marks a build whose join only asks whether a pair of two 8-byte
+	// integers is present. Its build rows may stay for a filter of the probe. It is
+	// absent from remote pipelines, which probe without the filter.
+	PairProbe        bool
 	NeedAllocateSels bool
 	TrackNullKeys    bool
 	// NullAwareOuter: this build is the outer side of a null-aware RIGHT

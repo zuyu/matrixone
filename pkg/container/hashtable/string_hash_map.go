@@ -56,6 +56,10 @@ type StringHashMap struct {
 	// filter is built by a reader, see FilteredLookups.
 	filter      atomic.Pointer[missFilter]
 	filterTried atomic.Bool
+
+	// pairFilter is built by a reader, see PairFilterFor.
+	pairFilter      atomic.Pointer[PairFilter]
+	pairFilterTried atomic.Bool
 }
 
 var (
@@ -82,6 +86,7 @@ func (ht *StringHashMap) cellAt(index uint64) *StringHashMapCell {
 
 func (ht *StringHashMap) Free() {
 	ht.freeMissFilter()
+	ht.freePairFilter()
 	ht.freeCells(ht.cells)
 	ht.cells = nil
 	ht.account = nil

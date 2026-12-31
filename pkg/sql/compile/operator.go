@@ -188,6 +188,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.NeedBatches = t.NeedBatches
 		op.NeedAllocateSels = t.NeedAllocateSels
 		op.MembershipProbe = t.MembershipProbe
+		op.PairProbe = t.PairProbe
 		op.IsShuffle = t.IsShuffle
 		op.Conditions = t.Conditions
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
@@ -3433,6 +3434,7 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.JoinDiagnostic = arg.JoinDiagnostic
 
 		ret.NeedBatches = arg.NeedBuildBatches()
+		ret.PairProbe = !arg.AsofBuildLeft && arg.ProbesBuildPairs()
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
@@ -3529,6 +3531,7 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 		}
 		ret.Conditions = rewriteJoinExprToHashBuildExpr(buildConditions)
 		ret.NeedBatches = arg.NeedBuildBatches()
+		ret.PairProbe = !arg.AsofBuildLeft && arg.ProbesBuildPairs()
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()

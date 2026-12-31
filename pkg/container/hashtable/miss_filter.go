@@ -88,6 +88,11 @@ func (l *FilteredLookups) FindStringBatch(ht *StringHashMap, states [][3]uint64,
 	}
 }
 
+// Missing returns whether most of the last lookups found nothing.
+func (l *FilteredLookups) Missing() bool {
+	return l.filtered
+}
+
 // missFilterFor returns the table's filter. The first reader that has missed
 // often enough, and more often than not, builds it, while the others go on
 // without. It is nil when it is not there yet, when there is no memory for it,

@@ -454,6 +454,23 @@ func (hashJoin *HashJoin) ProbesBuildKeyOnly() bool {
 	return true
 }
 
+// ProbesBuildPairs reports whether the join only asks whether a pair of two
+// 8-byte integers is on the build side, where both are plain columns.
+func (hashJoin *HashJoin) ProbesBuildPairs() bool {
+	if !hashJoin.ProbesBuildKeyOnly() || hashJoin.NullAwareOuter || hashJoin.NullAwareList ||
+		len(hashJoin.EqConds) != 2 || len(hashJoin.EqConds[0]) != 2 || !colexec.PlainColumns(hashJoin.EqConds[1]) {
+		return false
+	}
+	for _, keys := range hashJoin.EqConds {
+		for _, key := range keys {
+			if id := types.T(key.Typ.Id); id != types.T_int64 && id != types.T_uint64 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (hashJoin *HashJoin) NeedBuildBatches() bool {
 	if hashJoin.IsAsof() {
 		return true

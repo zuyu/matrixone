@@ -33,7 +33,7 @@ func TestLegacyIteratorFootprintExcludesTransactionalPlan(t *testing.T) {
 		unsafe.Sizeof((*IntHashMap)(nil))+6*sliceSize,
 		unsafe.Sizeof(intHashMapIterator{}))
 	require.Equal(t,
-		3*unsafe.Sizeof((*StrHashMap)(nil))+6*sliceSize+unsafe.Sizeof(hashtable.FilteredLookups{}),
+		4*unsafe.Sizeof((*StrHashMap)(nil))+6*sliceSize+unsafe.Sizeof(hashtable.FilteredLookups{}),
 		unsafe.Sizeof(strHashmapIterator{}))
 }
 

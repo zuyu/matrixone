@@ -209,6 +209,10 @@ type StrHashMap struct {
 	hashMap            *hashtable.StringHashMap
 	mp                 *mpool.MPool
 	iteratorAllocation *IteratorAllocation
+	// pairRows visits the build rows of a map with two 8-byte keys, pairRowCount
+	// of them. See KeepPairRows.
+	pairRows     hashtable.PairRows
+	pairRowCount int
 }
 
 // IntHashMap key is int64, value is an uint64 (start from 1)
@@ -236,6 +240,7 @@ type strHashmapIterator struct {
 	nonMatching   []bool
 	strHashStates [][3]uint64
 	lookups       hashtable.FilteredLookups
+	pairs         *pairLookups // nil until a map with KeepPairRows is probed
 }
 
 type intHashMapIterator struct {

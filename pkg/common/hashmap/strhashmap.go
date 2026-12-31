@@ -327,6 +327,7 @@ func (m *StrHashMap) Free() {
 	}
 	m.hashMap.Free()
 	m.hashMap = nil
+	m.pairRows = nil
 }
 
 func (m *StrHashMap) PreAlloc(n uint64) error {

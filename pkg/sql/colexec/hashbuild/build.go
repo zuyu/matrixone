@@ -831,7 +831,7 @@ func (hashBuild *HashBuild) build(
 		bundleTransferred = true
 	}
 
-	if !hashBuild.NeedBatches {
+	if !hashBuild.NeedBatches && (spillMode || !hashBuild.PairProbe || !ctr.hashmapBuilder.keepPairRows(hashBuild.Conditions)) {
 		ctr.hashmapBuilder.cleanBatches(proc)
 	}
 

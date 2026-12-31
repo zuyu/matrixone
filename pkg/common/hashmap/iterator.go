@@ -240,6 +240,9 @@ func changeStrIteratorOwner(it *strHashmapIterator, next *StrHashMap) {
 	}
 	it.mp = next
 	it.lookups = hashtable.FilteredLookups{}
+	if it.pairs != nil {
+		it.pairs.restart()
+	}
 }
 
 func (itr *strHashmapIterator) keyBufferCompatible(next *StrHashMap) bool {
@@ -1546,9 +1549,18 @@ func (it *int64PairIterator) Find(start, count int, vecs []*vector.Vector) ([]ui
 		return nil, nil, err
 	}
 	itr.ensureCapacity(count)
-	itr.keyBuffer = itr.keyBuffer[:16*count]
 	x := vector.MustFixedColNoTypeCheck[uint64](vecs[0])[start : start+count]
 	y := vector.MustFixedColNoTypeCheck[uint64](vecs[1])[start : start+count]
+	if itr.mp.pairRows != nil {
+		if itr.pairs == nil {
+			itr.pairs = new(pairLookups)
+		}
+		if filter := itr.pairs.filterFor(itr, y); filter != nil {
+			itr.findPairs(filter, x, y)
+			return itr.values, itr.zValues, nil
+		}
+	}
+	itr.keyBuffer = itr.keyBuffer[:16*count]
 	pairs := types.DecodeSlice[[2]uint64](itr.keyBuffer)
 	for j := range pairs {
 		pairs[j] = [2]uint64{x[j], y[j]}
