@@ -17,6 +17,7 @@ package mergecte
 import (
 	"math/bits"
 	"runtime"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -296,6 +297,9 @@ func (s *stateSet[S]) insertBatch(n int, hash hashRows[S], take []int64, start i
 	if err := s.grow(n); err != nil {
 		return err
 	}
+	// Measure the gap before hashing, but keep workers spinning between
+	// hashing and insertion, which always follow one another closely.
+	park := s.crew.longGap(time.Now())
 	// Alone, every share is hashed with the scratch of the first worker.
 	hashParallel := !s.hashAlone
 	if err := s.run(hashParallel, func(w int) error {
@@ -308,7 +312,10 @@ func (s *stateSet[S]) insertBatch(n int, hash hashRows[S], take []int64, start i
 		return err
 	}
 	s.locateTables()
+	s.crew.park = park
 	err := s.run(true, func(p int) error { return s.insertTable(p, n) })
+	s.crew.park = false
+	s.crew.lastBatch = time.Now()
 	for p := range s.tables {
 		for _, row := range s.rows[s.parts[p] : s.parts[p]+s.news[p]] {
 			inserted.Add(uint64(start + int(row)))

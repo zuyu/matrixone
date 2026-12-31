@@ -30,6 +30,10 @@ const crewSpin = 100 * time.Microsecond
 type crew struct {
 	workers int
 	task    func(w int)
+	// The caller publishes park with task. Only the last phase of a batch
+	// can ask workers to sleep as soon as they finish.
+	park      bool
+	lastBatch time.Time
 	// gen counts the tasks given, running the workers still on the last one.
 	gen     atomic.Uint64
 	running atomic.Int32
@@ -50,6 +54,11 @@ func newCrew(workers int) *crew {
 		go c.work(w)
 	}
 	return c
+}
+
+// longGap predicts whether spinning after this batch will time out.
+func (c *crew) longGap(now time.Time) bool {
+	return !c.lastBatch.IsZero() && now.Sub(c.lastBatch) > crewSpin
 }
 
 // run calls task with every worker's number, task(0) on the calling
@@ -77,7 +86,12 @@ func (c *crew) work(w int) {
 	var seen uint64
 	for c.next(&seen) {
 		c.task(w)
+		// The next task may be published as soon as running reaches zero.
+		park := c.park
 		c.running.Add(-1)
+		if park {
+			c.sleep(seen)
+		}
 	}
 }
 
@@ -97,13 +111,7 @@ func (c *crew) next(seen *uint64) bool {
 			continue
 		}
 		if time.Now().After(deadline) {
-			c.mu.Lock()
-			for c.gen.Load() == *seen && !c.stopped.Load() {
-				c.sleepers++
-				c.cond.Wait()
-				c.sleepers--
-			}
-			c.mu.Unlock()
+			c.sleep(*seen)
 			deadline = time.Now().Add(crewSpin)
 			continue
 		}
@@ -112,6 +120,18 @@ func (c *crew) next(seen *uint64) bool {
 			runtime.Gosched()
 		}
 	}
+}
+
+// sleep rechecks under the same lock as both broadcasts, in case the
+// caller has already started the next task or stopped the crew.
+func (c *crew) sleep(seen uint64) {
+	c.mu.Lock()
+	for c.gen.Load() == seen && !c.stopped.Load() {
+		c.sleepers++
+		c.cond.Wait()
+		c.sleepers--
+	}
+	c.mu.Unlock()
 }
 
 // stop ends the goroutines and waits for them.
